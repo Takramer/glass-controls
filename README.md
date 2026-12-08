@@ -1,10 +1,25 @@
 # glass-controls
 
-A small, framework-free layer of glass controls for the web: a nav capsule, buttons, a segmented control with a travelling lens, a slider and a switch whose knobs turn to glass, frosted menus and plain glass surfaces. Each moves on springs the way Apple's controls do: a press swells it, a drag pulls and stretches it, a release springs it back.
+Liquid glass controls for any web page. Add one attribute to a button, a range input or a checkbox, and it turns to glass that bends the page behind it and moves on springs. No framework, no runtime dependencies.
+
+![A glass segmented nav, a glass slider and a glass Continue button over a photo of a colourful glass facade](docs/img/hero.jpg)
+
+The kit holds a nav capsule, buttons, a segmented control with a travelling lens, a slider and a switch whose knobs turn to glass, frosted menus and plain glass surfaces. Each moves the way Apple's controls do: a press swells it, a drag pulls and stretches it, a release springs it back.
 
 The optics are not new. Every surface and lens runs on the WebGL2 engine from [liquid-glass](https://github.com/bilalgursen/liquid-glass) by Bilal Abdullah Gürşen (MIT), bundled here with its notice. This kit adds the controls, the touch physics, the label colour and the accessibility rules. See [Credits](#credits).
 
-![A segmented nav, a slider and a button in glass over a colourful glass facade](docs/img/hero.jpg)
+## Try it
+
+There is no hosted demo yet. The examples run from a clone in under a minute:
+
+```sh
+git clone https://github.com/Takramer/glass-controls.git
+cd glass-controls
+npm run serve          # python3 -m http.server 8811
+open http://127.0.0.1:8811/examples/
+```
+
+The examples load the built file in `dist/`, so they need no install and no build step. Any static server works.
 
 ## Install and use
 
@@ -69,6 +84,14 @@ The kit follows Apple's Liquid Glass. Neither material is fully see-through.
 
 ## How it works
 
+```mermaid
+flowchart LR
+  A["Page under the glass<br/>(DOM, images)"] -->|painted into| B["Canvas picture"]
+  B --> C["Shared WebGL2 context<br/>lens, rim light, colour split"]
+  C -->|copied into| D["2D canvas inside<br/>each control"]
+  E["Pointer"] --> F["Spring physics"] --> D
+```
+
 1. A WebGL shader cannot read the page, so the kit paints what sits under each surface into a canvas.
 2. One shared WebGL2 context bends that picture through a rounded lens, with a light rim and a small colour split at the edge.
 3. The result lands on a 2D canvas inside the control, so it scrolls, stacks and clips with it.
@@ -93,23 +116,23 @@ The page picture has limits. It leaves out shadows, conic gradients, masks, rota
 
 | Button at rest | Hovered | Pressed and pulled right | Selected |
 |---|---|---|---|
-| ![](docs/img/button-rest.jpg) | ![](docs/img/button-hover.jpg) | ![](docs/img/button-pressed.jpg) | ![](docs/img/button-selected.jpg) |
+| ![A glass button at rest](docs/img/button-rest.jpg) | ![The glass button hovered](docs/img/button-hover.jpg) | ![The glass button pressed and pulled to the right](docs/img/button-pressed.jpg) | ![The glass button selected, filled with the accent colour](docs/img/button-selected.jpg) |
 
 | Segmented, at rest | Caught between Month and Year |
 |---|---|
-| ![](docs/img/segmented-rest.jpg) | ![](docs/img/segmented-travel.jpg) |
+| ![A glass segmented control at rest](docs/img/segmented-rest.jpg) | ![The segmented lens caught between Month and Year](docs/img/segmented-travel.jpg) |
 
 | Slider at rest | Held: the thumb turns to a lens | Dragged |
 |---|---|---|
-| ![](docs/img/slider-rest.jpg) | ![](docs/img/slider-held.jpg) | ![](docs/img/slider-drag.jpg) |
+| ![A glass slider at rest](docs/img/slider-rest.jpg) | ![The slider thumb held, swollen into a clear lens](docs/img/slider-held.jpg) | ![The slider thumb dragged along the track](docs/img/slider-drag.jpg) |
 
 | Nav capsule | Menu open | A finger on a menu row |
 |---|---|---|
-| ![](docs/img/nav.jpg) | ![](docs/img/nav-menu-open.jpg) | ![](docs/img/nav-menu-press.jpg) |
+| ![A glass nav capsule over a photo](docs/img/nav.jpg) | ![The nav with a frosted menu open](docs/img/nav-menu-open.jpg) | ![A finger pressing a row in the frosted menu](docs/img/nav-menu-press.jpg) |
 
 | Surface | Switches in a frosted menu |
 |---|---|
-| ![](docs/img/surface.jpg) | ![](docs/img/switch.jpg) |
+| ![A plain glass surface over a photo](docs/img/surface.jpg) | ![Glass switches inside a frosted menu](docs/img/switch.jpg) |
 
 Press and drag: [press.mp4](docs/img/press.mp4) ([gif](docs/img/press.gif)), [drag.mp4](docs/img/drag.mp4) ([gif](docs/img/drag.gif)).
 
@@ -180,13 +203,9 @@ Spring                                        // the damped spring, if you want 
 
 0.2.0 removes `refract` and `LIVE`, along with `data-glass-scene`, `--gc-bezel`, `--gc-refraction` and `--gc-chroma`. The engine replaces them.
 
-## Run the examples
+## Build and check
 
-```sh
-npm install
-npm run serve          # python3 -m http.server 8811
-open http://127.0.0.1:8811/examples/
-```
+To run the examples, see [Try it](#try-it). To work on the source, run `npm install` first.
 
 `npm run build` rebuilds `dist/` with esbuild. `npm run check` builds, then checks the spring, server safety, the MIT notice, the lack of runtime imports and the material values.
 
