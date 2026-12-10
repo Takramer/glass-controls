@@ -383,7 +383,8 @@ float bendAt(float x, float ior) {
 // The bend in each colour: blue refracts more than red (its index is higher), so the rim splits
 // into a warm inner and a cool outer fringe. split = the share the index spreads either side.
 vec3 bentPhysical(vec2 at, vec2 inward, float x, float split, float lod) {
-  float dn = split * (uIor - 1.0);
+  // × 2.5: glass's own spread is a fraction of a pixel at this size; this shows it on hard edges only.
+  float dn = split * (uIor - 1.0) * 2.5;
   return vec3(
     backdrop(toUv(at + inward * bendAt(x, uIor - dn)), lod).r,
     backdrop(toUv(at + inward * bendAt(x, uIor)), lod).g,
@@ -519,7 +520,10 @@ void main() {
     vec2 magnified = local / (uMag * h + 1.0);
     // How far across the bevel this point is (0 at the rim), on the physical profile.
     float across = -fd / bandWidth;
-    vec2 inward = -bendDir * uRefract;
+    // Glass cannot shift what is behind it much further than it is thick. The peak bend is held to a
+    // third of the shorter half size and to the bevel band, so a short capsule keeps a clear middle and
+    // a corner never folds the backdrop back on itself.
+    vec2 inward = -bendDir * min(uRefract, min(0.33 * min(uHalf.x, uHalf.y), bandWidth * 1.2));
     vec2 bend = inward * bendAt(across, uIor);
     float split = uDisp * 0.35;
     float lod = max(mix(uBlurCenter, uBlurEdge, pow(bendEdge, 1.3)) + uBlurShift, 0.0);
@@ -529,6 +533,10 @@ void main() {
       // colour split, so one bent point is enough; uFrostMix lets the sharp bend show through.
       vec3 frost = frosted(at + bend, uFrostBlur * mix(1.0, uFrostEdge, pow(bendEdge, 1.3)));
       glass = uFrostMix < 1.0 ? mix(bentPhysical(at, inward, across, split, lod), frost, uFrostMix) : frost;
+      // A light frost does not hide the colour split: red and blue keep their own offsets from green,
+      // read a mip softer so a busy backdrop splits into a smooth fringe, not per-pixel glitter.
+      float soft = lod + 1.5;
+      glass = max(glass + (bentPhysical(at, inward, across, split, soft) - backdrop(toUv(at + bend), soft)) * vec3(1.0, 0.0, 1.0), 0.0);
     } else {
       glass = bentPhysical(at, inward, across, split, lod);
     }
@@ -585,10 +593,11 @@ void main() {
   // Specular: a glint where the bevel faces the light. The light sits up and to the left and swings
   // towards the cursor when there is one, so the glint travels round the rim as the pointer moves.
   vec2 toLight = normalize(mix(vec2(-0.45, -0.89), uLightDir, uLightMix) + 1e-6);
-  // A low light, so the glint falls on the steep rim, not on the gentle slope inside it.
-  vec3 halfway = normalize(normalize(vec3(toLight, 0.3)) + vec3(0.0, 0.0, 1.0));
-  float onRim = smoothstep(uBevel * -0.3, uBevel * -0.04, dist);
-  glass += vec3(1.0) * pow(max(dot(normal, halfway), 0.0), 64.0) * onRim * uSpecular;
+  // The rim is steepest where it meets the page, so a low light catches the edges that face it, all
+  // along them: the top and left at rest. It brightens the rim line itself (a soft band centred on
+  // it), so it never reads as a second border.
+  float onLine = (dist + rimW * 1.8) / (rimW * 2.5);
+  glass += vec3(1.0) * pow(max(dot(dir, toLight), 0.0), 3.0) * exp(-onLine * onLine) * uSpecular;
 
   // Caustic: warm light gathering inside the bottom edge.
   glass += vec3(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth) * down * uCaustic;

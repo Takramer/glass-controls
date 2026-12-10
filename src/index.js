@@ -127,8 +127,8 @@ function slider(host, sig) {
   host.classList.add('gc-range')
   const W = 64, H = 40, REST = 0.62, RW = W * REST
   const knob = knobOf(host)
-  // Less bend than the tabs: at full strength the rim wraps the dark track round the thumb.
-  const g = new Lens(host, knob, { w: W, h: H, r: H / 2, bend: 0.35 })
+  // As much bend as the switch knob: the physical profile keeps the bend to a thin rim, so it no longer wraps the track.
+  const g = new Lens(host, knob, { w: W, h: H, r: H / 2, bend: 0.5, mag: 0.6 }) // as much bend as the switch knob; the track swells under it
   const min = +range.min || 0, max = range.max === '' ? 100 : +range.max, step = +range.step || 1
   const geo = () => {
     const b = host.getBoundingClientRect(), t = track.getBoundingClientRect()
@@ -148,7 +148,7 @@ function slider(host, sig) {
     const fill = x.x - G.tx // at the minimum the thumb's round end would show a sliver of it
     const fw = fill <= RW / 2 + 0.5 ? '0px' : `${fill.toFixed(2)}px`
     if (host.style.getPropertyValue('--gc-fill-w') !== fw) { host.style.setProperty('--gc-fill-w', fw); g.repaint() } // the lens shows the fill
-    g.pose(x.x, G.cy, s.x * (1 + st), s.x * (1 - st * 0.45), clamp((s.x - REST) / (1 - REST), 0, 1) * 0.75) // part white, so the held thumb stays easy to find
+    g.pose(x.x, G.cy, s.x * (1 + st), s.x * (1 - st * 0.45), clamp((s.x - REST) / (1 - REST), 0, 1) * 0.88) // a little white, so the held thumb stays easy to find without going milky
     return held || !(x.still && s.still)
   })
   const set = () => {

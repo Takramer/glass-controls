@@ -103,7 +103,8 @@ for (const [W, H] of WIDTHS) {
     })
     await page.mouse.move(2, H - 2)
     // One unmeasured pass first: each photo is decoded once on first sight, by any build. The phase measures steady scrolling.
-    await until(2000, (i) => page.mouse.wheel(0, i % 120 < 60 ? 40 : -40))
+    // The phase's own wheel pattern, run until it has covered the same range twice (time-bound runs fall short under the throttle).
+    for (let i = 0; i < 240; i++) await page.mouse.wheel(0, i % 120 < 60 ? 40 : -40)
     await pause(300)
     await phase('scroll', () => until(2000, (i) => page.mouse.wheel(0, i % 120 < 60 ? 40 : -40)))
 
