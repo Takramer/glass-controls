@@ -7,12 +7,17 @@
 // state, an opt-in gooey droplet and an opt-in frosted blur (cards).
 //
 // Cost model: the loop runs only while a spring moves, a surface is dirty or the
-// cursor light changes; at rest it stops completely. Off-screen surfaces are not
-// drawn. `prefers-reduced-motion` freezes every spring at its target.
-// If WebGL2 is missing or the context is lost, every surface falls back to plain CSS.
+// cursor light turns far enough to show; at rest it stops completely. Off-screen
+// surfaces are not drawn. Each view keeps its backdrop on the GPU and uploads it again
+// only when its picture's `version` changes, so light and motion cost one draw call.
+// `prefers-reduced-motion` freezes every spring at its target. If WebGL2 is missing the
+// surfaces keep plain CSS; a lost context shows CSS until the browser restores it.
 //
-// COPY THIS FILE VERBATIM. Do not rewrite or "simplify" the shader: the look comes
-// from the exact constants below. MIT: https://github.com/bilalgursen/liquid-glass
+// Changed from upstream (glass-controls): per-view textures and versions, the light
+// threshold, context restore, a sliding backdrop picture (uBackRect), fewer frost taps
+// for a small blur, the bend from Snell's law over a superellipse bevel, dispersion in
+// the physical order, Schlick Fresnel and a glint that follows the light. The other
+// constants are upstream's: the look comes from them. MIT: https://github.com/bilalgursen/liquid-glass
 
 export type Rgb = [number, number, number]
 export type Rgba = [number, number, number, number]
@@ -75,7 +80,15 @@ export type GlassLens = {
   borderWidth?: number
   /** Textured lens: paints what lies beneath and bends it. */
   refraction?: {
-    paint: (back: CanvasRenderingContext2D, front: CanvasRenderingContext2D) => void
+    /** Called only when `version` changes (or is omitted). Declare one parameter if nothing rides on top. */
+    paint?: (back: CanvasRenderingContext2D, front: CanvasRenderingContext2D) => void
+    /**
+     * Instead of `paint`: a ready picture of the backdrop, larger than the canvas, uploaded when `version`
+     * changes. (x, y) is the canvas's top-left inside it in device px, so the glass slides over it for free.
+     */
+    picture?: { canvas: HTMLCanvasElement; x: number; y: number }
+    /** Anything that changes when the picture does; the same value reuses the last upload. */
+    version?: unknown
     refract: number
     magnify: number
     dispersion: number
@@ -104,12 +117,17 @@ export type GlassLens = {
     inner?: number
     reflection?: number
     caustic?: number
-    /** Falloff of the bend from the rim inwards, an exponent [1.6]; × how far in it reaches [1]. */
+    /** Falloff of the radial bend from the rim inwards, an exponent [1.6]; × how far any bend reaches in [1]. */
     bendCurve?: number
     bendDepth?: number
     /** Saturation of what shows through [1]; × the frost at the rim [1]. */
     saturation?: number
     frostEdge?: number
+    /** Index of refraction of the glass [1.5]; the bevel's profile, a superellipse exponent [4: squircle, 2: circle]. */
+    ior?: number
+    profile?: number
+    /** × the glint that follows the light [1]. */
+    specular?: number
   }
   /** Rim light leans towards the cursor. */
   cursorLight: boolean
@@ -131,6 +149,8 @@ export type GlassView = {
   drawn?: () => void
   /** The GPU context is gone: return to the plain CSS look. */
   lost: () => void
+  /** The GPU context is back (the view is drawn again by itself). */
+  restored?: () => void
 }
 
 export type GlassEngine = {
@@ -145,8 +165,31 @@ export type GlassEngine = {
 /** Damped spring. `omega` = speed (rad/s), `zeta` = damping ratio (< 1 bounces). Returns true while moving. */
 export type Spring = { x: number; v: number }
 export function stepSpring(s: Spring, target: number, { omega, zeta }: { omega: number; zeta: number }, dt: number) {
+  advanceSpring(s, target, omega, zeta, dt)
+  // Thresholds scale with the target so pixel springs do not idle on an invisible tail.
+  const scale = Math.max(1, Math.abs(target))
+  const settled = Math.abs(s.x - target) < 5e-4 * scale && Math.abs(s.v) < 0.005 * scale
+  if (settled) {
+    s.x = target
+    s.v = 0
+  }
+  return !settled
+}
+
+/** The spring's exact solution over dt: the same path at 60, 120 or 144 Hz, and stable on a long frame. */
+export function advanceSpring(s: Spring, target: number, omega: number, zeta: number, dt: number) {
   const d = s.x - target
-  if (zeta > 0.9995) {
+  if (zeta > 1.0005) {
+    // Overdamped: it creeps in without overshoot, slower the heavier the damping.
+    const sq = omega * Math.sqrt(zeta * zeta - 1)
+    const b = (s.v + zeta * omega * d) / sq
+    const e = Math.exp(-zeta * omega * dt)
+    const ch = Math.cosh(sq * dt)
+    const sh = Math.sinh(sq * dt)
+    const x = (d * ch + b * sh) * e
+    s.x = target + x
+    s.v = e * sq * (d * sh + b * ch) - zeta * omega * x
+  } else if (zeta > 0.9995) {
     const b = s.v + omega * d
     const e = Math.exp(-omega * dt)
     s.x = target + (d + b * dt) * e
@@ -161,14 +204,6 @@ export function stepSpring(s: Spring, target: number, { omega, zeta }: { omega: 
     s.x = target + x
     s.v = e * wd * (b * cos - d * sin) - zeta * omega * x
   }
-  // Thresholds scale with the target so pixel springs do not idle on an invisible tail.
-  const scale = Math.max(1, Math.abs(target))
-  const settled = Math.abs(s.x - target) < 5e-4 * scale && Math.abs(s.v) < 0.005 * scale
-  if (settled) {
-    s.x = target
-    s.v = 0
-  }
-  return !settled
 }
 
 /** Every spring the kit uses. Hover width/height bounce out of phase: the glass wobbles like a drop. */
@@ -240,6 +275,29 @@ export function surfaceColorOf(el: Element | null): string {
   return 'white'
 }
 
+/** 1 / the largest bend across the bevel, so `refract` stays the bend's peak in design units (see bendAt in the shader). */
+const norms = new Map<string, number>()
+export function bendNorm(ior: number, profile: number) {
+  const key = `${ior}:${profile}`
+  let n = norms.get(key)
+  if (n === undefined) {
+    let peak = 1e-6
+    for (let i = 0; i <= 512; i++) {
+      const u = 1 - i / 512, up = u ** profile
+      const y = Math.max(1 - up, 0) ** (1 / profile)
+      const slope = u ** (profile - 1) * Math.max(1 - up, 1e-4) ** (1 / profile - 1)
+      const len = Math.hypot(slope, 1), nx = slope / len, nz = 1 / len, eta = 1 / ior
+      const c = eta * nz - Math.sqrt(1 - eta * eta * (1 - nz * nz))
+      peak = Math.max(peak, (-(c * nx) / Math.max(eta - c * nz, 1e-3)) * (0.15 + y))
+    }
+    norms.set(key, (n = 1 / peak))
+  }
+  return n
+}
+
+/** Device pixels per CSS px the glass is drawn at (capped at 2: the bend hides finer detail). */
+export const deviceScale = () => Math.min(window.devicePixelRatio || 1, 2)
+
 /** The lens is designed 120 units tall; every optic below is in those units. */
 export const DESIGN_HEIGHT = 120
 
@@ -251,6 +309,7 @@ void main() { gl_Position = vec4(a, 0.0, 1.0); }
 const FRAGMENT = `#version 300 es
 precision highp float;
 uniform vec2 uSize, uCenter, uHalf, uLightDir;
+uniform vec4 uBackRect;
 uniform float uUnit, uDevicePx, uRadius, uBevel, uBodyX, uBand, uFieldRadius;
 uniform vec3 uDrop;
 uniform vec4 uBlob;
@@ -263,29 +322,36 @@ uniform float uBorderWidth, uBorderAlpha;
 uniform sampler2D uBack, uFront;
 uniform float uTextured, uRefract, uMag, uDisp, uBlurCenter, uBlurEdge, uBlurShift, uFrost, uFrostBlur, uFrostMix;
 uniform float uFrostEdge, uSaturation, uBendCurve, uEdgeBand;
+uniform float uIor, uProfile, uBendNorm, uSpecular;
 uniform vec2 uRadial;
 uniform float uCssPx;
 out vec4 outColor;
 
 // design units -> texture uv (textures are uploaded flipped: top row at v = 1)
+// uBackRect: where this canvas sits in the backdrop picture (device px) and the picture's size.
 vec2 toUv(vec2 d) {
-  vec2 q = d * uUnit;
-  return clamp(vec2(q.x / uSize.x, 1.0 - q.y / uSize.y), vec2(0.0005), vec2(0.9995));
+  vec2 q = d * uUnit + uBackRect.xy;
+  return clamp(vec2(q.x / uBackRect.z, 1.0 - q.y / uBackRect.w), vec2(0.0005), vec2(0.9995));
 }
 vec3 backdrop(vec2 st, float lod) {
   vec4 c = textureLod(uBack, st, lod);
   return c.rgb + (1.0 - c.a) * uSurface;
 }
 // Frosted glass: the backdrop under a gaussian blur of deviation sigma (design units),
-// gathered from 32 taps on a golden-angle spiral out to 2.5 deviations. Each tap reads a
+// gathered from taps on a golden-angle spiral out to 2.5 deviations. Each tap reads a
 // mip about as wide as the gap between taps, so the frost stays smooth while the backdrop moves.
+// A small blur needs few taps: 8 up to a deviation of 2 device px, rising to 32 at 8 px.
+int taps(float sigma) { return int(clamp(ceil(sigma * uUnit * 4.0), 8.0, 32.0)); }
 vec3 frosted(vec2 p, float sigma) {
   float lod = max(log2(sigma * 0.8 * uUnit) - 0.5, 0.0);
   vec3 sum = vec3(0.0);
   float total = 0.0;
+  int n = taps(sigma);
+  float nf = float(n);
   for (int i = 0; i < 32; i++) {
+    if (i >= n) break;
     float f = float(i) + 0.5;
-    float r = sqrt(f / 32.0) * 2.5 * sigma;
+    float r = sqrt(f / nf) * 2.5 * sigma;
     float a = f * 2.39996323;
     float w = exp(-0.5 * r * r / (sigma * sigma));
     sum += backdrop(toUv(p + r * vec2(cos(a), sin(a))), lod) * w;
@@ -299,6 +365,29 @@ vec3 bent(vec2 p, vec2 bend, float split, float lod) {
     backdrop(toUv(p + bend * (1.0 + split)), lod).r,
     backdrop(toUv(p + bend), lod).g,
     backdrop(toUv(p + bend * (1.0 - split)), lod).b);
+}
+// Physically based bend. Across the bevel (x: 0 at the rim, 1 where the top turns flat) the glass is a
+// convex superellipse of exponent uProfile (2 = a circle, 4 = Apple's squircle). Light from the backdrop
+// leaves straight up through it; tracing it back, a ray entering the top surface refracts by Snell's
+// law and runs through the glass to the backdrop, so it lands this far inwards (× uBendNorm makes the
+// largest bend 1). The bend peaks just inside the rim and fades to nothing on the flat top.
+float bendAt(float x, float ior) {
+  float u = 1.0 - clamp(x, 0.0, 1.0);
+  float up = pow(u, uProfile);
+  float y = pow(max(1.0 - up, 0.0), 1.0 / uProfile);
+  float slope = pow(u, uProfile - 1.0) * pow(max(1.0 - up, 1e-4), 1.0 / uProfile - 1.0);
+  vec3 n = normalize(vec3(slope, 0.0, 1.0));
+  vec3 t = refract(vec3(0.0, 0.0, -1.0), n, 1.0 / ior);
+  return -t.x / max(-t.z, 1e-3) * (0.15 + y) * uBendNorm;
+}
+// The bend in each colour: blue refracts more than red (its index is higher), so the rim splits
+// into a warm inner and a cool outer fringe. split = the share the index spreads either side.
+vec3 bentPhysical(vec2 at, vec2 inward, float x, float split, float lod) {
+  float dn = split * (uIor - 1.0);
+  return vec3(
+    backdrop(toUv(at + inward * bendAt(x, uIor - dn)), lod).r,
+    backdrop(toUv(at + inward * bendAt(x, uIor)), lod).g,
+    backdrop(toUv(at + inward * bendAt(x, uIor + dn)), lod).b);
 }
 float roundRect(vec2 p, vec2 b, float r) {
   vec2 q = abs(p) - b + r;
@@ -362,9 +451,12 @@ vec3 frostedRadial(vec2 q, float sigma) {
   float lod = max(log2(sigma * 0.8 * uUnit) - 0.5, 0.0);
   vec3 sum = vec3(0.0);
   float total = 0.0;
+  int n = taps(sigma);
+  float nf = float(n);
   for (int i = 0; i < 32; i++) {
+    if (i >= n) break;
     float f = float(i) + 0.5;
-    float r = sqrt(f / 32.0) * 2.5 * sigma;
+    float r = sqrt(f / nf) * 2.5 * sigma;
     float a = f * 2.39996323;
     vec2 t = q + r * vec2(cos(a), sin(a));
     float w = exp(-0.5 * r * r / (sigma * sigma)) * step(shape(t), 0.0);
@@ -416,13 +508,19 @@ void main() {
     // shape its direction would break along the diagonals. Mask and light keep the real shape.
     float bendEdge = edge;
     vec2 bendDir = dir;
+    float fd = dist;
+    float bandWidth = uBevel * uEdgeBand;
     if (uBand > 0.0) {
-      float fd = field(local);
+      fd = field(local);
       bendDir = normalize(vec2(field(local + vec2(e, 0.0)) - fd, field(local + vec2(0.0, e)) - fd) + 1e-6);
       bendEdge = 1.0 - smoothstep(0.0, uBand, -fd);
+      bandWidth = uBand;
     }
     vec2 magnified = local / (uMag * h + 1.0);
-    vec2 bend = -bendDir * uRefract * pow(bendEdge, uBendCurve);
+    // How far across the bevel this point is (0 at the rim), on the physical profile.
+    float across = -fd / bandWidth;
+    vec2 inward = -bendDir * uRefract;
+    vec2 bend = inward * bendAt(across, uIor);
     float split = uDisp * 0.35;
     float lod = max(mix(uBlurCenter, uBlurEdge, pow(bendEdge, 1.3)) + uBlurShift, 0.0);
     vec2 at = uCenter + magnified;
@@ -430,9 +528,9 @@ void main() {
       // Frosted (inside the glass only: outside, nothing of it shows). The frost hides the
       // colour split, so one bent point is enough; uFrostMix lets the sharp bend show through.
       vec3 frost = frosted(at + bend, uFrostBlur * mix(1.0, uFrostEdge, pow(bendEdge, 1.3)));
-      glass = uFrostMix < 1.0 ? mix(bent(at, bend, split, lod), frost, uFrostMix) : frost;
+      glass = uFrostMix < 1.0 ? mix(bentPhysical(at, inward, across, split, lod), frost, uFrostMix) : frost;
     } else {
-      glass = bent(at, bend, split, lod);
+      glass = bentPhysical(at, inward, across, split, lod);
     }
     // Vibrancy: what shows through, more (or less) saturated.
     if (uSaturation != 1.0) glass = max(mix(vec3(dot(glass, vec3(0.2126, 0.7152, 0.0722))), glass, uSaturation), 0.0);
@@ -463,8 +561,10 @@ void main() {
   float ring = exp(-hx * hx);
   glass *= dim(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * uInner * 1.5);
 
-  // Rim light + fresnel; leans a little towards the cursor when there is one.
-  float fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
+  // Rim light + Fresnel (Schlick, from the index: glass reflects 4 % head on, nearly all at a grazing
+  // angle); leans a little towards the cursor when there is one.
+  float f0 = pow((uIor - 1.0) / (uIor + 1.0), 2.0);
+  float fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - normal.z, 0.0, 1.0), 5.0);
   float rimW = max(uDevicePx * 1.1, 1.0) * uRimWidth;
   float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(dist + rimW * 1.8));
   float fall = exp(-(local.y / 30.0) * (local.y / 30.0));
@@ -481,6 +581,14 @@ void main() {
   vec3 rimCol = mix(vec3(1.0), warmCool, down * 0.6);
   rimCol = mix(rimCol, vec3(0.12, 0.6, 1.2), back * 0.85);
   glass += rimCol * (rimLine * rimDir * uRim + fresnel * front * uFresnel * step(0.001, uRim));
+
+  // Specular: a glint where the bevel faces the light. The light sits up and to the left and swings
+  // towards the cursor when there is one, so the glint travels round the rim as the pointer moves.
+  vec2 toLight = normalize(mix(vec2(-0.45, -0.89), uLightDir, uLightMix) + 1e-6);
+  // A low light, so the glint falls on the steep rim, not on the gentle slope inside it.
+  vec3 halfway = normalize(normalize(vec3(toLight, 0.3)) + vec3(0.0, 0.0, 1.0));
+  float onRim = smoothstep(uBevel * -0.3, uBevel * -0.04, dist);
+  glass += vec3(1.0) * pow(max(dot(normal, halfway), 0.0), 64.0) * onRim * uSpecular;
 
   // Caustic: warm light gathering inside the bottom edge.
   glass += vec3(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth) * down * uCaustic;
@@ -509,47 +617,69 @@ function createEngine(): GlassEngine | null {
     console.warn('[liquid-glass] shader failed to compile', gl.getShaderInfoLog(s))
     return null
   }
-  const vs = compile(gl.VERTEX_SHADER, VERTEX)
-  const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT)
-  const program = gl.createProgram()
-  if (!vs || !fs || !program) return null
-  gl.attachShader(program, vs)
-  gl.attachShader(program, fs)
-  gl.linkProgram(program)
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null
-  gl.useProgram(program)
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
-  const attr = gl.getAttribLocation(program, 'a')
-  gl.enableVertexAttribArray(attr)
-  gl.vertexAttribPointer(attr, 2, gl.FLOAT, false, 0, 0)
-
-  // Two shared layers for textured lenses: what lies beneath, and what rides on top.
-  const layer = () => {
-    const canvas = document.createElement('canvas')
-    const ctx = canvas.getContext('2d')
+  const locations = new Map<string, WebGLUniformLocation | null>()
+  let empty: WebGLTexture | null = null
+  const texture = (mips: boolean) => {
     const tex = gl.createTexture()
     gl.bindTexture(gl.TEXTURE_2D, tex)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4))
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    return { canvas, ctx, tex }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR)
+    if (mips) gl.generateMipmap(gl.TEXTURE_2D)
+    return tex
+  }
+  // Everything that lives on the GPU, built again when a lost context comes back.
+  const setup = () => {
+    const vs = compile(gl.VERTEX_SHADER, VERTEX)
+    const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT)
+    const program = gl.createProgram()
+    if (!vs || !fs || !program) return false
+    gl.attachShader(program, vs)
+    gl.attachShader(program, fs)
+    gl.linkProgram(program)
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return false
+    gl.useProgram(program)
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
+    const attr = gl.getAttribLocation(program, 'a')
+    gl.enableVertexAttribArray(attr)
+    gl.vertexAttribPointer(attr, 2, gl.FLOAT, false, 0, 0)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+    locations.clear()
+    for (const [name, value] of [['uBack', 0], ['uFront', 1]] as const) gl.uniform1i(gl.getUniformLocation(program, name), value)
+    u = (name: string) => {
+      if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name))
+      return locations.get(name) ?? null
+    }
+    empty = texture(false)
+    return true
+  }
+  let u = (_name: string): WebGLUniformLocation | null => null
+  if (!setup()) return null
+
+  // Two shared 2D layers that textured lenses paint into: what lies beneath, and what rides on top.
+  const layer = () => {
+    const canvas = document.createElement('canvas')
+    return { canvas, ctx: canvas.getContext('2d') }
   }
   const back = layer()
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-  gl.generateMipmap(gl.TEXTURE_2D)
   const front = layer()
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
   if (!back.ctx || !front.ctx) return null
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
-  gl.uniform1i(gl.getUniformLocation(program, 'uBack'), 0)
-  gl.uniform1i(gl.getUniformLocation(program, 'uFront'), 1)
-  const locations = new Map<string, WebGLUniformLocation | null>()
-  const u = (name: string) => {
-    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name))
-    return locations.get(name) ?? null
+  // Each textured view keeps its own pictures on the GPU. They are painted and uploaded again only when
+  // the view's `version` changes, so a redraw for light or motion costs one draw call, not two uploads.
+  type Cache = { back: WebGLTexture | null; front: WebGLTexture | null; version: unknown; w: number; h: number; lx: number; ly: number; mix: number; sx: number; sy: number; light: boolean }
+  let caches = new WeakMap<GlassView, Cache>()
+  const cacheOf = (v: GlassView) => {
+    let c = caches.get(v)
+    if (!c) caches.set(v, (c = { back: null, front: null, version: NaN, w: 0, h: 0, lx: 0, ly: -1, mix: -1, sx: 0, sy: 0, light: false }))
+    return c
+  }
+  const forget = (v: GlassView) => {
+    const c = caches.get(v)
+    if (c) { gl.deleteTexture(c.back); gl.deleteTexture(c.front); caches.delete(v) }
   }
 
   const views = new Set<GlassView>()
@@ -588,14 +718,17 @@ function createEngine(): GlassEngine | null {
     const m = v.lens(refresh)
     if (!m || m.width < 2 || m.height < 2) {
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height)
+      cacheOf(v).light = false // nothing drawn: the light has nothing to redraw
       return
     }
+    // Written only when they change: each write invalidates the page's style.
     const st = v.canvas.style
-    st.left = `${m.left}px`
-    st.top = `${m.top}px`
-    st.width = `${m.width}px`
-    st.height = `${m.height}px`
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const place = [`${m.left}px`, `${m.top}px`, `${m.width}px`, `${m.height}px`] as const
+    if (st.left !== place[0]) st.left = place[0]
+    if (st.top !== place[1]) st.top = place[1]
+    if (st.width !== place[2]) st.width = place[2]
+    if (st.height !== place[3]) st.height = place[3]
+    const dpr = deviceScale()
     const devW = Math.max(2, Math.round(m.width * dpr))
     const devH = Math.max(2, Math.round(m.height * dpr))
     if (v.canvas.width !== devW || v.canvas.height !== devH) {
@@ -611,24 +744,54 @@ function createEngine(): GlassEngine | null {
 
     const unit = m.unit
     const r = m.refraction
+    const c = cacheOf(v)
+    c.sx = m.screenX
+    c.sy = m.screenY
+    c.light = m.cursorLight
     if (r) {
-      for (const l of [back, front]) {
-        if (l.canvas.width !== devW || l.canvas.height !== devH) {
-          l.canvas.width = devW
-          l.canvas.height = devH
+      // A paint that takes one argument never draws a front layer: it gets the shared empty texture.
+      const hasFront = !!r.paint && r.paint.length > 1
+      const pic = r.picture
+      if (pic && (r.version === undefined || r.version !== c.version || c.w !== pic.canvas.width || c.h !== pic.canvas.height)) {
+        c.back ??= texture(true)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, c.back)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pic.canvas)
+        gl.generateMipmap(gl.TEXTURE_2D)
+        c.version = r.version
+        c.w = pic.canvas.width
+        c.h = pic.canvas.height
+      } else if (!pic && (r.version === undefined || r.version !== c.version || c.w !== devW || c.h !== devH)) {
+        for (const l of hasFront ? [back, front] : [back]) {
+          if (l.canvas.width !== devW || l.canvas.height !== devH) {
+            l.canvas.width = devW
+            l.canvas.height = devH
+          }
+          l.ctx!.setTransform(1, 0, 0, 1, 0, 0)
+          l.ctx!.clearRect(0, 0, devW, devH)
+          l.ctx!.setTransform(dpr, 0, 0, dpr, 0, 0)
         }
-        l.ctx!.setTransform(1, 0, 0, 1, 0, 0)
-        l.ctx!.clearRect(0, 0, devW, devH)
-        l.ctx!.setTransform(dpr, 0, 0, dpr, 0, 0)
+        r.paint?.(back.ctx!, front.ctx!)
+        c.back ??= texture(true)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, c.back)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, back.canvas)
+        gl.generateMipmap(gl.TEXTURE_2D)
+        if (hasFront) {
+          c.front ??= texture(false)
+          gl.activeTexture(gl.TEXTURE1)
+          gl.bindTexture(gl.TEXTURE_2D, c.front)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, front.canvas)
+        }
+        c.version = r.version
+        c.w = devW
+        c.h = devH
       }
-      r.paint(back.ctx!, front.ctx!)
       gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, back.tex)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, back.canvas)
-      gl.generateMipmap(gl.TEXTURE_2D)
+      gl.bindTexture(gl.TEXTURE_2D, c.back)
       gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, front.tex)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, front.canvas)
+      gl.bindTexture(gl.TEXTURE_2D, hasFront ? c.front : empty)
+      gl.uniform4f(u('uBackRect'), pic ? pic.x : 0, pic ? pic.y : 0, c.w, c.h)
     }
     gl.uniform1f(u('uTextured'), r ? 1 : 0)
     gl.uniform1f(u('uRefract'), r?.refract ?? 0)
@@ -670,6 +833,12 @@ function createEngine(): GlassEngine | null {
     gl.uniform1f(u('uTopBase'), 0.02 * m.strength * (k.reflection ?? 1))
     gl.uniform1f(u('uRimWidth'), Math.max(0.05, k.rimWidth ?? 1))
     gl.uniform1f(u('uFresnel'), 0.02 * (k.fresnel ?? 1))
+    const ior = Math.max(1.01, k.ior ?? 1.5)
+    const profile = Math.max(1.5, k.profile ?? 4)
+    gl.uniform1f(u('uIor'), ior)
+    gl.uniform1f(u('uProfile'), profile)
+    gl.uniform1f(u('uBendNorm'), bendNorm(ior, profile))
+    gl.uniform1f(u('uSpecular'), 0.4 * m.strength * (k.specular ?? 1))
     gl.uniform1f(u('uBendCurve'), Math.max(0.05, k.bendCurve ?? 1.6))
     gl.uniform1f(u('uEdgeBand'), 0.35 * Math.max(0.05, k.bendDepth ?? 1))
     gl.uniform1f(u('uSaturation'), Math.max(0, k.saturation ?? 1))
@@ -686,12 +855,29 @@ function createEngine(): GlassEngine | null {
     const dx = pointer.x - m.screenX
     const dy = pointer.y - m.screenY
     const d = Math.hypot(dx, dy)
-    gl.uniform2f(u('uLightDir'), d > 0.5 ? dx / d : 0, d > 0.5 ? dy / d : -1)
-    gl.uniform1f(u('uLightMix'), m.cursorLight ? pointer.mix : 0)
+    c.lx = d > 0.5 ? dx / d : 0
+    c.ly = d > 0.5 ? dy / d : -1
+    c.mix = m.cursorLight ? pointer.mix : 0
+    gl.uniform2f(u('uLightDir'), c.lx, c.ly)
+    gl.uniform1f(u('uLightMix'), c.mix)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
     v.ctx.clearRect(0, 0, devW, devH)
     v.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH)
     v.drawn?.()
+  }
+
+  // The light moved enough to show on this view: its direction turned by more than about 1.5°, or it
+  // faded noticeably. A glass far from the cursor barely turns, so a mouse sweep redraws only what is near.
+  const lightChanged = (v: GlassView) => {
+    const c = caches.get(v)
+    if (!c) return true
+    if (!c.light) return false
+    const dx = pointer.x - c.sx
+    const dy = pointer.y - c.sy
+    const d = Math.hypot(dx, dy)
+    const lx = d > 0.5 ? dx / d : 0
+    const ly = d > 0.5 ? dy / d : -1
+    return Math.abs(pointer.mix - c.mix) > 0.04 || lx * c.lx + ly * c.ly < 0.99966
   }
 
   let raf = 0
@@ -713,7 +899,7 @@ function createEngine(): GlassEngine | null {
       const moving = v.step(dt, still)
       if (moving) running = true
       if (!v.visible) continue
-      if (moving || v.dirty || relight) {
+      if (moving || v.dirty || (relight && lightChanged(v))) {
         const refresh = v.dirty
         v.dirty = false
         draw(v, refresh)
@@ -759,13 +945,29 @@ function createEngine(): GlassEngine | null {
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', invalidateAll)
   // A radial bend scales with the viewport.
   window.addEventListener('resize', invalidateAll, { passive: true })
-  glCanvas.addEventListener('webglcontextlost', () => {
+  // A lost context (a GPU reset, too many contexts) shows the CSS look until the browser gives it back,
+  // then everything is built and drawn again. preventDefault is what lets it come back.
+  glCanvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault()
     dead = true
+    cancelAnimationFrame(raf)
+    raf = 0
+    last = 0
+    caches = new WeakMap()
     for (const v of views) {
       v.lost()
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height)
     }
-    engine = undefined
+  })
+  glCanvas.addEventListener('webglcontextrestored', () => {
+    if (!setup()) return
+    dead = false
+    glCanvas.width = glCanvas.height = 1
+    for (const v of views) {
+      v.dirty = true
+      v.restored?.()
+    }
+    wake()
   })
 
   return {
@@ -773,7 +975,10 @@ function createEngine(): GlassEngine | null {
       views.add(v)
       wake()
     },
-    remove: (v) => views.delete(v),
+    remove: (v) => {
+      views.delete(v)
+      forget(v)
+    },
     wake,
     resolveColor,
   }

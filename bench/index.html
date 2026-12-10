@@ -1,0 +1,30 @@
+<!doctype html><html lang="en"><head><title>glass-controls bench</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="../dist/glass-controls.css">
+<!-- A long page of photos and text with ?n= glass buttons: the first floats in a fixed bar, the rest scroll with the page. -->
+<style>
+  html, body { margin: 0; background: #111; font: 15px/1.5 system-ui, -apple-system, sans-serif; color: #fff; }
+  .bar { position: fixed; top: 12px; left: 50%; translate: -50% 0; z-index: 2; }
+  .band { position: relative; min-height: 70vh; padding: 80px 24px; overflow: clip; display: grid; place-items: center; }
+  .band > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .band p { position: relative; max-width: 60ch; margin: 0 auto; text-shadow: 0 1px 2px #000; }
+  .grid { position: relative; display: flex; flex-wrap: wrap; gap: 16px; justify-content: center; max-width: 900px; }
+</style>
+<script type="module">
+  import { init } from '../dist/glass-controls.js'
+  const q = new URLSearchParams(location.search).get('n'), n = q === null ? 5 : +q
+  const make = () => { const b = document.createElement('button'); b.dataset.glass = 'button'; b.textContent = 'Continue'; return b }
+  if (n) document.querySelector('.bar').append(make())
+  const grids = [...document.querySelectorAll('.grid')]
+  for (let i = 1; i < n; i++) grids[i % grids.length].append(make())
+  window.glass = init()
+  window.benchReady = true
+</script>
+</head><body>
+<div class="bar"></div>
+<section class="band"><img src="../examples/photos/glass-building.jpg" alt=""><div class="grid"></div></section>
+<section class="band"><img src="../examples/photos/neon-street.jpg" alt=""><p>Liquid glass bends what lies under it. This paragraph is here so the page snapshot has text to paint, wrap and measure, the way a real page would. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p></section>
+<section class="band"><img src="../examples/photos/monstera.jpg" alt=""><div class="grid"></div></section>
+<section class="band"><img src="../examples/photos/facade-berlin.jpg" alt=""><p>Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore.</p></section>
+</body></html>

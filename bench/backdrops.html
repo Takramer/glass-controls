@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><head><title>glass-controls on light and dark</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="../dist/glass-controls.css">
+<!-- The same controls on a white page, a black page and a striped one, for judging the rim and the bend by eye. -->
+<style>
+  html, body { margin: 0; font: 15px/1.5 system-ui, -apple-system, sans-serif; }
+  section { display: flex; gap: 20px; align-items: center; justify-content: center; padding: 40px 24px; }
+  .light { background: #fff; color: #111; }
+  .dark { background: #000; color: #fff; --gc-tint: #222; --gc-ink: #fff; --gc-halo: rgb(0 0 0 / 0.9); }
+  .stripes { background: repeating-linear-gradient(90deg, #111 0 6px, #f4f4f4 6px 12px); }
+  .capsule { padding: 4px; }
+</style>
+<script type="module">
+  import { init } from '../dist/glass-controls.js'
+  window.glass = init()
+</script>
+</head><body>
+<section class="light"><button data-glass="button">Continue</button>
+  <div data-glass="surface" class="capsule"><div data-glass="segmented" role="group" aria-label="Range"><button aria-pressed="true">Day</button><button aria-pressed="false">Week</button><button aria-pressed="false">Month</button></div></div></section>
+<section class="dark"><button data-glass="button">Continue</button>
+  <div data-glass="surface" class="capsule"><div data-glass="segmented" role="group" aria-label="Range"><button aria-pressed="true">Day</button><button aria-pressed="false">Week</button><button aria-pressed="false">Month</button></div></div></section>
+<section class="stripes"><button data-glass="button">Continue</button>
+  <div data-glass="surface" class="capsule"><div data-glass="segmented" role="group" aria-label="Range"><button aria-pressed="true">Day</button><button aria-pressed="false">Week</button><button aria-pressed="false">Month</button></div></div></section>
+</body></html>

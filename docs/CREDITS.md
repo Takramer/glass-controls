@@ -15,6 +15,6 @@ All six are from Unsplash, used under the [Unsplash License](https://unsplash.co
 
 ## Code
 
-- **liquid-glass**, MIT License, Copyright (c) 2026 Bilal Abdullah Gürşen. https://github.com/bilalgursen/liquid-glass. `src/engine.ts` and `src/dom-snapshot.ts` are copied from it, each with its notice, and the licence is in `src/LICENSE.liquid-glass`. The one change to the engine's code: `surfaceColorOf` walks every ancestor up to `<html>` and falls back to white. `src/surface.ts` and `src/lens.ts` are written after its design.
+- **liquid-glass**, MIT License, Copyright (c) 2026 Bilal Abdullah Gürşen. https://github.com/bilalgursen/liquid-glass. `src/engine.ts` and `src/dom-snapshot.ts` are copied from it, each with its notice, and the licence is in `src/LICENSE.liquid-glass`. Changes to the engine's code: `surfaceColorOf` walks every ancestor up to `<html>` and falls back to white; it also keeps each view's backdrop on the GPU, restores a lost context, and bends light by Snell's law over a squircle bevel (the profile and the method follow kube.io's write-up, https://kube.io/blog/liquid-glass-css-svg/), with dispersion, Fresnel and a specular glint. The header of `src/engine.ts` lists each change. `src/surface.ts` and `src/lens.ts` are written after its design.
 
-Version 0.1.0 used liquid-glass-js by Eamon Liu (MIT) for its lenses and kube.io's published refraction method for its rims. Version 0.2.0 uses neither.
+Version 0.1.0 used liquid-glass-js by Eamon Liu (MIT) for its lenses and kube.io's published refraction method for its rims. Version 0.2.0 used neither; the engine now takes the bevel profile and the Snell's-law method from kube.io again.

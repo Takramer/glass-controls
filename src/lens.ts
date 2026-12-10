@@ -77,6 +77,7 @@ export class Lens {
   private moved = false
   private nudge = () => {}
   private teardown = () => {}
+  private bump = () => {}
 
   constructor(private root: HTMLElement, private knob: HTMLElement, size: { w: number; h: number; r: number; bend?: number; mag?: number }) {
     this.w = size.w; this.h = size.h; this.r = size.r; this.bend = size.bend ?? 1; this.mag = size.mag ?? 0.12
@@ -91,7 +92,7 @@ export class Lens {
     let color: Rgb = [1, 1, 1], surface: Rgb = [1, 1, 1], selected = '#111', fit = false
     const redraw = () => { view.dirty = true; engine.wake() }
     // What the control sits over, read once per press: the lens moves, the page under it does not.
-    const page = { canvas: document.createElement('canvas'), ctx: null as CanvasRenderingContext2D | null, key: '', stale: true }
+    const page = { canvas: document.createElement('canvas'), ctx: null as CanvasRenderingContext2D | null, key: '', stale: true, version: 0, place: '' }
     const paintPage = (back: CanvasRenderingContext2D, padX: number, padTop: number, width: number, height: number) => {
       const b = root.getBoundingClientRect(), t = back.canvas, key = `${t.width}:${t.height}:${Math.round(b.left * 2)}:${Math.round(b.top * 2)}`
       page.ctx ??= page.canvas.getContext('2d')
@@ -138,6 +139,9 @@ export class Lens {
         }
         const padX = fit ? 0 : 16, padTop = fit ? 0 : Math.round(this.h * 0.3 + 6), padBottom = fit ? 0 : Math.round(this.h * 1.1 + 8)
         const box = root.getBoundingClientRect(), unit = this.h / UNITS
+        // The picture under the lens changes only when the control moves or something in it does, not as the lens slides.
+        const key = `${root.offsetWidth}:${root.offsetHeight}:${Math.round(box.left * 2)}:${Math.round(box.top * 2)}:${fit}`
+        if (refresh || key !== page.place) { page.place = key; page.version++ }
         const hx = fit ? Math.min((this.w / 2) * this.sx, this.x, root.offsetWidth - this.x) : (this.w / 2) * this.sx
         const hy = fit ? Math.min((this.h / 2) * this.sy, this.y, root.offsetHeight - this.y) : (this.h / 2) * this.sy
         const round = this.r >= Math.min(this.w, this.h) / 2 - 0.5
@@ -156,6 +160,7 @@ export class Lens {
               paintPage(back, padX, padTop, root.offsetWidth + 2 * padX, root.offsetHeight + padTop + padBottom)
               paintControl(back, front, root, selected, redraw)
             },
+            version: page.version,
             refract: lerp(6, 37, pc) * OPTICS * lerp(0.06, 1, pc) * this.bend, magnify: this.mag * pc, dispersion: 0.12 * pc * this.bend,
             blurCenter: 0, blurEdge: 0, frost: 1 - pc, // 1 is the flat pill, 0 is perfectly clear
           },
@@ -163,11 +168,12 @@ export class Lens {
         }
       },
       drawn: () => { knob.dataset.live = '' },
-      lost: () => { delete knob.dataset.live; this.wake = this.nudge = () => {} },
+      lost: () => { delete knob.dataset.live },
     }
     this.wake = () => { view.dirty = true; engine.wake() }
     this.nudge = () => { this.moved = true; engine.wake() } // redraw without re-reading sizes and colours
-    const io = new IntersectionObserver(([e]) => { view.visible = e.isIntersecting; this.wake() }); io.observe(root)
+    this.bump = () => { page.version++ } // the control under the lens changed, not the page under it
+    const io = new IntersectionObserver((es) => { view.visible = es[es.length - 1].isIntersecting; this.wake() }); io.observe(root)
     document.fonts?.ready.then(() => this.wake())
     engine.add(view)
     this.teardown = () => { io.disconnect(); engine.remove(view); this.wake = this.nudge = () => {} }
@@ -184,5 +190,7 @@ export class Lens {
   }
   /** What is under it changed. */
   refresh() { this.wake() }
+  /** Something inside the control moved (a slider's fill, a switch's track colour): paint it again on the next pose. */
+  repaint() { this.bump() }
   destroy() { this.teardown(); this.teardown = () => {} }
 }

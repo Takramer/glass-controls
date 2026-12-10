@@ -93,7 +93,7 @@ flowchart LR
 ```
 
 1. A WebGL shader cannot read the page, so the kit paints what sits under each surface into a canvas.
-2. One shared WebGL2 context bends that picture through a rounded lens, with a light rim and a small colour split at the edge.
+2. One shared WebGL2 context bends that picture through a rounded lens. The bend follows Snell's law through a squircle-shaped bevel (index of refraction 1.5), so it peaks just inside the rim and leaves the middle clear. Blue bends a little more than red, as in real glass, Fresnel brightens the grazing edge, and a glint on the rim follows the light.
 3. The result lands on a 2D canvas inside the control, so it scrolls, stacks and clips with it.
 
 Until the first frame, and for good without WebGL2, every control keeps its CSS material. Without WebGL2 or JavaScript no label can change colour, so the tint rises to 72% and dark labels still read.
@@ -152,10 +152,13 @@ The CSS needs `color-mix()`: Chrome 111, Safari 16.2, Firefox 113 or newer. Real
 
 ## Performance
 
-- One `requestAnimationFrame` loop drives every spring and stops when all of them are still.
-- One WebGL2 context serves every surface and lens.
-- A surface re-reads the page at most once per 120 ms. Only surfaces that float (fixed or sticky) re-read it during a scroll.
+- One `requestAnimationFrame` loop drives every spring and stops when all of them are still. Springs step by their exact solution, so they move the same at 60 Hz and 120 Hz.
+- One WebGL2 context serves every surface and lens. Each keeps its backdrop on the GPU: a hover, a press or the cursor light redraws it without uploading anything.
+- A surface reads the page with a margin round it. While it floats over a scrolling page, or a press drags it, the picture slides on the GPU; it reads the page again past the margin, once a scroll stops, or when something under it changed (at most once per 120 ms).
+- The cursor light redraws only the glass it turns on by more than about 1.5°.
 - A lens reads the page when a finger lands.
+- A lost GPU context shows the CSS material until the browser restores it, then the glass comes back.
+- `npm run perf` measures all of this in Chromium with a 4x CPU throttle and fails past `scripts/perf-budget.json`.
 - Keep glass to the control layer: a bar, a menu, a few buttons.
 
 ## Accessibility
