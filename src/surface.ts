@@ -3,7 +3,7 @@
 // the first frame, and for good without WebGL2, the element keeps its CSS material.
 // After github.com/bilalgursen/liquid-glass, MIT.
 import { drawDom } from './dom-snapshot'
-import { DESIGN_HEIGHT, SPRINGS, clamp, getGlassEngine, lerp, rgbCss, stepSpring, surfaceColorOf, type GlassLens, type GlassView, type Rgb, type Spring } from './engine'
+import { DESIGN_HEIGHT, SPRINGS, clamp, deviceScale, getGlassEngine, lerp, rgbCss, stepSpring, surfaceColorOf, type GlassLens, type GlassView, type Rgb, type Spring } from './engine'
 
 /** Readers who asked for less keep the plain CSS material. */
 export const GLASS = typeof matchMedia !== 'undefined' && !matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches
@@ -17,9 +17,8 @@ export type SurfaceOpts = {
   live?: () => boolean
 }
 
-// While the page scrolls, one floating surface re-reads the page per frame, and a control scrolling
-// into view keeps its CSS material until the scroll settles.
-let lastScroll = 0, readFrame: CSSNumberish | null = null
+// A control scrolling into view keeps its CSS material until the scroll settles.
+let lastScroll = 0
 if (typeof window !== 'undefined') addEventListener('scroll', () => { lastScroll = performance.now() }, { passive: true, capture: true })
 
 // A snapshot cannot read canvases, masks or anything else that moves on its own. Glass over an element
@@ -41,7 +40,8 @@ let probeCtx: CanvasRenderingContext2D | null | undefined
 const getProbe = () => {
   if (probeCtx === undefined) {
     const c = document.createElement('canvas'); c.width = PW; c.height = PH
-    probeCtx = c.getContext('2d', { willReadFrequently: true })
+    // On the GPU, like the page picture it shrinks: only these 48 × 16 pixels come back, not the whole picture.
+    probeCtx = c.getContext('2d')
   }
   return probeCtx
 }
@@ -91,14 +91,17 @@ export function surface(host: HTMLElement, o: SurfaceOpts = {}): (() => void) | 
 
   let scrolled = false, w = 0, h = 0, corner: number | null = null, tint = 0, blur = 0, labels: HTMLElement[] = [host], padY = 0, padL = 0, moves = false, ready = false, pressed = false, hovered = false
   let surfaceRgb: Rgb = [1, 1, 1], color: Rgb = [1, 1, 1]
-  const page = { canvas: document.createElement('canvas'), ctx: null as CanvasRenderingContext2D | null, key: '', at: 0, stale: true, timer: 0 }
+  // The page under the glass, read with a margin round it. While the glass moves over the page (it floats
+  // as the page scrolls, or a press drags it) the picture slides instead of being read again; it is read
+  // again when the glass leaves the margin, 150 ms after a scroll stops, or when something changed.
+  const page = { canvas: document.createElement('canvas'), ctx: null as CanvasRenderingContext2D | null, at: 0, stale: true, timer: 0, tail: 0, version: 0, docX: 0, docY: 0, mx: 0, my: 0, w: 0, h: 0, inkAt: 0, hold: false }
   const press: Spring = { x: 0, v: 0 }, growX: Spring = { x: 0, v: 0 }, growY: Spring = { x: 0, v: 0 }
   const unready = () => { if (ready) { ready = false; delete host.dataset.glassReady } }
   // A chosen label keeps the pill's ink: it sits on a white pill.
   const ink = (dark: (el: HTMLElement) => boolean) => {
     for (const el of labels) {
       const next = !(el !== host && el.matches(CHOSEN)) && dark(el)
-      if (next !== el.hasAttribute('data-glass-light')) { el.toggleAttribute('data-glass-light', next); if (el === host) view.dirty = true }
+      if (next !== el.hasAttribute('data-glass-light')) el.toggleAttribute('data-glass-light', next) // only the ink changes: the glass is not drawn again
     }
   }
 
@@ -132,6 +135,40 @@ export function surface(host: HTMLElement, o: SurfaceOpts = {}): (() => void) | 
     blur = parseFloat(st.getPropertyValue('--gc-blur')) || 0
   }
 
+  // Near-black and white tie at a luminance of 0.185; the gap either side stops a label flickering there.
+  const inkFrom = (x: number, y: number, dpr: number, now: number) => {
+    page.inkAt = now
+    if (!readShade(page.canvas, x, y, w * dpr, h * dpr, tint, color)) return
+    const b = host.getBoundingClientRect()
+    ink((el) => {
+      const q = el === host ? b : el.getBoundingClientRect()
+      const L = shadeIn((q.left - b.left) / b.width, (q.top - b.top) / b.height, (q.right - b.left) / b.width, (q.bottom - b.top) / b.height)
+      return el.hasAttribute('data-glass-light') ? L < 0.21 : L < 0.16
+    })
+  }
+  const snapshot = (W: number, H: number, padX: number, padTop: number, padBottom: number, dpr: number, devW: number, devH: number, lx: number, ly: number) => {
+    page.ctx ??= page.canvas.getContext('2d')
+    const pg = page.ctx
+    if (!pg) return
+    // Room to slide: a press drags the glass up to 14 px; a floating surface scrolls over half a screen.
+    const mx = 24, my = moves ? Math.max(24, Math.round(Math.min(innerHeight, 800) / 2)) : 24
+    const cw = devW + Math.round(2 * mx * dpr), ch = devH + Math.round(2 * my * dpr)
+    if (page.canvas.width !== cw || page.canvas.height !== ch) { page.canvas.width = cw; page.canvas.height = ch }
+    pg.setTransform(1, 0, 0, 1, 0, 0); pg.clearRect(0, 0, cw, ch)
+    pg.setTransform(dpr, 0, 0, dpr, (padX + mx) * dpr, (padTop + my) * dpr)
+    pg.fillStyle = rgbCss(surfaceRgb); pg.fillRect(-padX - mx, -padTop - my, W + 2 * mx, H + 2 * my)
+    drawDom(pg, document.body, {
+      origin: { left: lx, top: ly },
+      region: { left: lx - padX - mx, top: ly - padTop - my, right: lx + w + padX + mx, bottom: ly + h + padBottom + my },
+      // Glass never shows other glass.
+      skip: (el) => el.hasAttribute('data-glass-host') || el.hasAttribute('data-glass-skip'),
+      onStale: () => { page.stale = true; view.dirty = true; engine.wake() },
+    })
+    Object.assign(page, { docX: lx + scrollX, docY: ly + scrollY, mx, my, w: devW, h: devH, at: performance.now(), stale: false })
+    page.version++
+    inkFrom((padX + mx) * dpr, (padTop + my) * dpr, dpr, page.at)
+  }
+
   const view: GlassView = {
     canvas, ctx, dirty: true, visible: false,
     step: (dt, still) => {
@@ -161,8 +198,21 @@ export function surface(host: HTMLElement, o: SurfaceOpts = {}): (() => void) | 
       const bevel = lerp(DESIGN_HEIGHT * 0.42, 62, pc)
       const radius = corner === null ? 999 : corner * (hy / (h / 2))
       const rect = host.getBoundingClientRect()
+      const W = w + 2 * padX, H = h + padTop + padBottom, dpr = deviceScale(), now = performance.now()
+      // The layout box's centre (the press transform scales about it), and where that sits on the page.
+      const lx = rect.left + (rect.width - w) / 2, ly = rect.top + (rect.height - h) / 2
+      if (page.hold) { page.hold = false; page.docX = lx + scrollX; page.docY = ly + scrollY }
+      const shiftX = page.docX - (lx + scrollX), shiftY = page.docY - (ly + scrollY)
+      const devW = Math.max(2, Math.round(W * dpr)), devH = Math.max(2, Math.round(H * dpr))
+      const live = !!o.live?.(), outside = Math.abs(shiftX) > page.mx - 0.5 || Math.abs(shiftY) > page.my - 0.5
+      if (page.w !== devW || page.h !== devH || outside || live || (page.stale && now - page.at > 120)) {
+        snapshot(W, H, padX, padTop, padBottom, dpr, devW, devH, lx, ly)
+        // ponytail: one page read per 120 ms per surface for a change in place; motion slides the picture instead.
+      } else if (page.stale && !page.timer) page.timer = window.setTimeout(() => { page.timer = 0; scrolled = true; engine.wake() }, 125 - (now - page.at))
+      const sx = page.docX - (lx + scrollX), sy = page.docY - (ly + scrollY)
+      const ox = Math.round((sx - page.mx) * dpr), oy = Math.round((sy - page.my) * dpr)
       return {
-        left: (scrolls ? -padL : -padX) - host.clientLeft, top: (scrolls ? -padY : -padTop) - host.clientTop, width: w + 2 * padX, height: h + padTop + padBottom, unit,
+        left: (scrolls ? -padL : -padX) - host.clientLeft, top: (scrolls ? -padY : -padTop) - host.clientTop, width: W, height: H, unit,
         cx: padX + w / 2, cy: padTop + h / 2, hx: w / 2 + grow * growX.x, hy, radius, bodyX: 0,
         bevel: corner === null ? bevel : Math.min(bevel, (radius / unit) * 1.2),
         band: corner === null ? undefined : bevel * 0.35,
@@ -174,47 +224,9 @@ export function surface(host: HTMLElement, o: SurfaceOpts = {}): (() => void) | 
         color, surface: surfaceRgb, edgeClear: 0.2,
         cursorLight: true,
         refraction: {
-          paint: (back) => {
-            back.translate(padX, padTop)
-            back.fillStyle = rgbCss(surfaceRgb)
-            back.fillRect(-padX, -padTop, w + 2 * padX, h + padTop + padBottom)
-            const r = host.getBoundingClientRect(), lx = r.left + (r.width - w) / 2, ly = r.top + (r.height - h) / 2
-            const target = back.canvas, now = performance.now()
-            // ponytail: a control in the flow keeps its backdrop as the page scrolls, so only what floats re-reads it.
-            const key = moves ? `${target.width}:${target.height}:${Math.round(lx * 2)}:${Math.round(ly * 2)}` : `${target.width}:${target.height}`
-            page.ctx ??= page.canvas.getContext('2d')
-            const live = !!o.live?.(), frameId = document.timeline.currentTime
-            const due = !page.at || (now - page.at > 120 && !(moves && readFrame === frameId))
-            // ponytail: one page read per 120 ms per surface, with a last one after the change stops.
-            if (!live && !due && !page.timer && (moves || page.stale || key !== page.key)) page.timer = window.setTimeout(() => { page.timer = 0; scrolled = true; engine.wake() }, 120)
-            let fresh = false
-            if (page.ctx && (live || (due && (page.stale || key !== page.key || moves)))) {
-              fresh = true; page.stale = false; page.key = key; page.at = now; if (moves) readFrame = frameId
-              if (page.canvas.width !== target.width || page.canvas.height !== target.height) { page.canvas.width = target.width; page.canvas.height = target.height }
-              const pg = page.ctx
-              pg.setTransform(1, 0, 0, 1, 0, 0); pg.clearRect(0, 0, target.width, target.height); pg.setTransform(back.getTransform())
-              drawDom(pg, document.body, {
-                origin: { left: lx, top: ly },
-                region: { left: lx - padX, top: ly - padTop, right: lx + w + padX, bottom: ly + h + padBottom },
-                // Glass never shows other glass.
-                skip: (el) => el.hasAttribute('data-glass-host') || el.hasAttribute('data-glass-skip'),
-                onStale: () => { page.stale = true; view.dirty = true; engine.wake() },
-              })
-            }
-            back.save(); back.setTransform(1, 0, 0, 1, 0, 0); back.drawImage(page.canvas, 0, 0); back.restore()
-            if (fresh) {
-              const s = target.width / (w + 2 * padX)
-              if (readShade(target, padX * s, padTop * s, w * s, h * s, tint, color)) {
-                const b = host.getBoundingClientRect()
-                // Near-black and white tie at a luminance of 0.185; the gap either side stops a label flickering there.
-                ink((el) => {
-                  const q = el === host ? b : el.getBoundingClientRect()
-                  const L = shadeIn((q.left - b.left) / b.width, (q.top - b.top) / b.height, (q.right - b.left) / b.width, (q.bottom - b.top) / b.height)
-                  return el.hasAttribute('data-glass-light') ? L < 0.21 : L < 0.16
-                })
-              }
-            }
-          },
+          // The picture slides under the glass on the GPU: no upload until it is read again.
+          version: page.version,
+          picture: { canvas: page.canvas, x: -ox, y: -oy },
           refract: lerp(44, 37, pc), magnify: 0, dispersion: 0.12, blurCenter: 0, blurEdge: 0,
           frost: tint, blur, blurMix: 1,
         },
@@ -231,13 +243,27 @@ export function surface(host: HTMLElement, o: SurfaceOpts = {}): (() => void) | 
     const off = () => host.matches(":disabled, [aria-disabled='true']")
     host.addEventListener('pointerdown', () => { if (!off()) { pressed = true; engine.wake() } }, on)
     for (const t of ['pointerup', 'pointercancel']) host.addEventListener(t, () => { pressed = false; engine.wake() }, on)
-    host.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse' && !off()) { hovered = true; dirty() } }, on)
-    host.addEventListener('pointerleave', () => { pressed = hovered = false; dirty() }, on)
+    // Hover changes the shape, not what is under it: redraw without reading the page again.
+    host.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse' && !off()) { hovered = true; engine.wake() } }, on)
+    host.addEventListener('pointerleave', () => { pressed = hovered = false; engine.wake() }, on)
   }
-  const io = new IntersectionObserver(([e]) => { view.visible = e.isIntersecting; dirty() }); io.observe(host)
+  // Back on screen it draws again from the picture it has; nothing under it changed by scrolling it away.
+  const io = new IntersectionObserver((es) => { view.visible = es[es.length - 1].isIntersecting; scrolled = true; engine.wake() }); io.observe(host)
   const ro = new ResizeObserver(dirty); ro.observe(host)
   const mo = new MutationObserver(dirty); mo.observe(host, { attributes: true, attributeFilter: ['class', 'disabled', 'aria-pressed', 'aria-current', 'hidden'] })
-  addEventListener('scroll', () => { if (moves) { scrolled = true; engine.wake() } }, { passive: true, capture: true, signal: ac.signal })
+  addEventListener('scroll', (e) => {
+    // A row or pane scrolling with the glass inside it carries what is behind it too: hold the
+    // picture where it is and read the page again, never slide it.
+    const t = e.target
+    if (t instanceof Element && t !== document.documentElement && t !== document.body && t.contains(host)) {
+      page.hold = true; page.stale = true; scrolled = true; engine.wake()
+      return
+    }
+    if (!moves) return
+    scrolled = true; engine.wake()
+    // Fixed things and inner scrollers do not slide with the page: one read once the scroll stops puts them right.
+    clearTimeout(page.tail); page.tail = window.setTimeout(() => { page.stale = true; scrolled = true; engine.wake() }, 150)
+  }, { passive: true, capture: true, signal: ac.signal })
   // A menu opening by transition is measured when it starts and again when it lands.
   for (const t of ['transitionrun', 'transitionend']) host.addEventListener(t, (e) => { if (e.target === host) dirty() }, on)
   if (o.live) document.addEventListener('play', dirty, { capture: true, signal: ac.signal })
@@ -246,7 +272,7 @@ export function surface(host: HTMLElement, o: SurfaceOpts = {}): (() => void) | 
   engine.add(view)
 
   return () => {
-    gone = true; ac.abort(); io.disconnect(); ro.disconnect(); mo.disconnect(); clearTimeout(page.timer)
+    gone = true; ac.abort(); io.disconnect(); ro.disconnect(); mo.disconnect(); clearTimeout(page.timer); clearTimeout(page.tail)
     engine.remove(view); canvas.remove()
     for (const el of new Set([host, ...labels])) el.removeAttribute('data-glass-light')
     for (const a of ['data-glass-host', 'data-glass-clip', 'data-glass-ready']) host.removeAttribute(a)

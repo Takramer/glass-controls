@@ -1,0 +1,14 @@
+{
+  "n5": {
+    "idle": { "draws": 0, "snap": 0 },
+    "hover": { "p95": 20, "snap": 0, "tex": 0 },
+    "press": { "p95": 20, "snap": 0, "tex": 0 },
+    "scroll": { "p95": 34, "snap": 20 }
+  },
+  "n20": {
+    "idle": { "draws": 0, "snap": 0 },
+    "hover": { "p95": 20, "snap": 0, "tex": 0, "mainPerFrame": 4, "gpuPerFrame": 7 },
+    "press": { "p95": 20, "snap": 0, "tex": 0, "mainPerFrame": 5, "gpuPerFrame": 3 },
+    "scroll": { "p95": 34, "snap": 40 }
+  }
+}

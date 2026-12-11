@@ -12,7 +12,7 @@
 // back. Under prefers-reduced-motion every spring snaps to its target. Without WebGL2, or under reduced
 // transparency, higher contrast or forced colors, the stylesheet's material stays.
 
-import { getGlassEngine } from './engine.ts'
+import { advanceSpring, getGlassEngine } from './engine.ts'
 import { Lens } from './lens.ts'
 import { GLASS, surface } from './surface.ts'
 
@@ -21,15 +21,14 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v))
 
 // ---- Springs, on one shared frame loop ------------------------------------------------------------
 // Tuned by response (seconds) and damping ratio, as Apple's are. 0.3 s at 0.7 settles with one small
-// overshoot. Four sub-steps a frame keep it stable on long frames.
+// overshoot. Stepped by its exact solution, so it moves the same at 60 Hz and 120 Hz.
 export class Spring {
   constructor(x, eps = 0.05, response = 0.3, damping = 0.7) {
     this.x = this.to = x; this.v = 0; this.eps = eps; this.w = (2 * Math.PI) / response; this.z = damping
   }
   step(dt) {
     if (reduceMQ.matches) return this.snap()
-    const k = this.w * this.w, c = 2 * this.z * this.w, h = dt / 4
-    for (let i = 0; i < 4; i++) { this.v += (-k * (this.x - this.to) - c * this.v) * h; this.x += this.v * h }
+    advanceSpring(this, this.to, this.w, this.z, dt)
   }
   get still() { return Math.abs(this.x - this.to) < this.eps && Math.abs(this.v) < this.eps * 10 }
   snap() { this.x = this.to; this.v = 0 }
@@ -41,7 +40,7 @@ let raf = 0, last = 0
 const loop = (t) => {
   const dt = Math.min(0.05, last ? (t - last) / 1000 : 1 / 60)
   last = t
-  raf = tick(dt) ? requestAnimationFrame(loop) : 0
+  raf = !driven && tick(dt) ? requestAnimationFrame(loop) : 0 // the engine took over again
   if (!raf) last = 0
 }
 // First in the engine's list, so springs step before any glass draws in that frame.
@@ -52,7 +51,7 @@ const drive = () => {
   if (!engine) return
   driven = true
   const canvas = document.createElement('canvas')
-  engine.add({ canvas, ctx: canvas.getContext('2d'), dirty: false, visible: false, step: tick, lens: () => null, lost: () => { driven = false; if (running.size && !raf) raf = requestAnimationFrame(loop) } })
+  engine.add({ canvas, ctx: canvas.getContext('2d'), dirty: false, visible: false, step: tick, lens: () => null, lost: () => { driven = false; if (running.size && !raf) raf = requestAnimationFrame(loop) }, restored: () => { driven = true; engine.wake() } })
 }
 const animate = (f) => { running.add(f); if (driven) engine.wake(); else if (!raf) raf = requestAnimationFrame(loop) }
 // A frame that stops for good once its control is destroyed. Wrap once per control, so the Set dedupes.
@@ -128,8 +127,8 @@ function slider(host, sig) {
   host.classList.add('gc-range')
   const W = 64, H = 40, REST = 0.62, RW = W * REST
   const knob = knobOf(host)
-  // Less bend than the tabs: at full strength the rim wraps the dark track round the thumb.
-  const g = new Lens(host, knob, { w: W, h: H, r: H / 2, bend: 0.35 })
+  // As much bend as the switch knob: the physical profile keeps the bend to a thin rim, so it no longer wraps the track.
+  const g = new Lens(host, knob, { w: W, h: H, r: H / 2, bend: 0.5, mag: 0.6 }) // as much bend as the switch knob; the track swells under it
   const min = +range.min || 0, max = range.max === '' ? 100 : +range.max, step = +range.step || 1
   const geo = () => {
     const b = host.getBoundingClientRect(), t = track.getBoundingClientRect()
@@ -147,8 +146,9 @@ function slider(host, sig) {
     x.step(dt); s.step(dt)
     const st = clamp(Math.abs(x.v) / 2400, 0, 0.28)
     const fill = x.x - G.tx // at the minimum the thumb's round end would show a sliver of it
-    host.style.setProperty('--gc-fill-w', fill <= RW / 2 + 0.5 ? '0px' : `${fill.toFixed(2)}px`)
-    g.pose(x.x, G.cy, s.x * (1 + st), s.x * (1 - st * 0.45), clamp((s.x - REST) / (1 - REST), 0, 1) * 0.75) // part white, so the held thumb stays easy to find
+    const fw = fill <= RW / 2 + 0.5 ? '0px' : `${fill.toFixed(2)}px`
+    if (host.style.getPropertyValue('--gc-fill-w') !== fw) { host.style.setProperty('--gc-fill-w', fw); g.repaint() } // the lens shows the fill
+    g.pose(x.x, G.cy, s.x * (1 + st), s.x * (1 - st * 0.45), clamp((s.x - REST) / (1 - REST), 0, 1) * 0.88) // a little white, so the held thumb stays easy to find without going milky
     return held || !(x.still && s.still)
   })
   const set = () => {
@@ -333,7 +333,8 @@ function toggle(host, sig) {
     s.to = held || Math.abs(pos.x - pos.to) > 0.08 ? 1 : 0
     pos.step(dt); s.step(dt)
     const p = clamp(s.x, 0, 1), k = 1 + (PEAK - 1) * p
-    sw.style.setProperty('--gc-on', clamp(pos.x, 0, 1).toFixed(3))
+    const lit = clamp(pos.x, 0, 1).toFixed(3)
+    if (sw.style.getPropertyValue('--gc-on') !== lit) { sw.style.setProperty('--gc-on', lit); g.repaint() } // the lens shows the track
     g.pose(PAD + KW / 2 + pos.x * (W - KW - 2 * PAD), H / 2, k, k, p * 0.6) // part white, so it never reads as a dark blob on the track
     return held || !(pos.still && s.still)
   })

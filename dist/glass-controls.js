@@ -1,7 +1,26 @@
 // src/engine.ts
 function stepSpring(s, target, { omega, zeta }, dt) {
+  advanceSpring(s, target, omega, zeta, dt);
+  const scale = Math.max(1, Math.abs(target));
+  const settled = Math.abs(s.x - target) < 5e-4 * scale && Math.abs(s.v) < 5e-3 * scale;
+  if (settled) {
+    s.x = target;
+    s.v = 0;
+  }
+  return !settled;
+}
+function advanceSpring(s, target, omega, zeta, dt) {
   const d = s.x - target;
-  if (zeta > 0.9995) {
+  if (zeta > 1.0005) {
+    const sq = omega * Math.sqrt(zeta * zeta - 1);
+    const b = (s.v + zeta * omega * d) / sq;
+    const e = Math.exp(-zeta * omega * dt);
+    const ch = Math.cosh(sq * dt);
+    const sh = Math.sinh(sq * dt);
+    const x = (d * ch + b * sh) * e;
+    s.x = target + x;
+    s.v = e * sq * (d * sh + b * ch) - zeta * omega * x;
+  } else if (zeta > 0.9995) {
     const b = s.v + omega * d;
     const e = Math.exp(-omega * dt);
     s.x = target + (d + b * dt) * e;
@@ -16,13 +35,6 @@ function stepSpring(s, target, { omega, zeta }, dt) {
     s.x = target + x;
     s.v = e * wd * (b * cos - d * sin) - zeta * omega * x;
   }
-  const scale = Math.max(1, Math.abs(target));
-  const settled = Math.abs(s.x - target) < 5e-4 * scale && Math.abs(s.v) < 5e-3 * scale;
-  if (settled) {
-    s.x = target;
-    s.v = 0;
-  }
-  return !settled;
 }
 var SPRINGS = {
   press: { omega: 16, zeta: 0.6 },
@@ -48,6 +60,25 @@ function surfaceColorOf(el) {
   }
   return "white";
 }
+var norms = /* @__PURE__ */ new Map();
+function bendNorm(ior, profile) {
+  const key = `${ior}:${profile}`;
+  let n = norms.get(key);
+  if (n === void 0) {
+    let peak = 1e-6;
+    for (let i = 0; i <= 512; i++) {
+      const u = 1 - i / 512, up = u ** profile;
+      const y = Math.max(1 - up, 0) ** (1 / profile);
+      const slope = u ** (profile - 1) * Math.max(1 - up, 1e-4) ** (1 / profile - 1);
+      const len = Math.hypot(slope, 1), nx = slope / len, nz = 1 / len, eta = 1 / ior;
+      const c = eta * nz - Math.sqrt(1 - eta * eta * (1 - nz * nz));
+      peak = Math.max(peak, -(c * nx) / Math.max(eta - c * nz, 1e-3) * (0.15 + y));
+    }
+    norms.set(key, n = 1 / peak);
+  }
+  return n;
+}
+var deviceScale = () => Math.min(window.devicePixelRatio || 1, 2);
 var DESIGN_HEIGHT = 120;
 var VERTEX = `#version 300 es
 in vec2 a;
@@ -56,6 +87,7 @@ void main() { gl_Position = vec4(a, 0.0, 1.0); }
 var FRAGMENT = `#version 300 es
 precision highp float;
 uniform vec2 uSize, uCenter, uHalf, uLightDir;
+uniform vec4 uBackRect;
 uniform float uUnit, uDevicePx, uRadius, uBevel, uBodyX, uBand, uFieldRadius;
 uniform vec3 uDrop;
 uniform vec4 uBlob;
@@ -68,29 +100,36 @@ uniform float uBorderWidth, uBorderAlpha;
 uniform sampler2D uBack, uFront;
 uniform float uTextured, uRefract, uMag, uDisp, uBlurCenter, uBlurEdge, uBlurShift, uFrost, uFrostBlur, uFrostMix;
 uniform float uFrostEdge, uSaturation, uBendCurve, uEdgeBand;
+uniform float uIor, uProfile, uBendNorm, uSpecular;
 uniform vec2 uRadial;
 uniform float uCssPx;
 out vec4 outColor;
 
 // design units -> texture uv (textures are uploaded flipped: top row at v = 1)
+// uBackRect: where this canvas sits in the backdrop picture (device px) and the picture's size.
 vec2 toUv(vec2 d) {
-  vec2 q = d * uUnit;
-  return clamp(vec2(q.x / uSize.x, 1.0 - q.y / uSize.y), vec2(0.0005), vec2(0.9995));
+  vec2 q = d * uUnit + uBackRect.xy;
+  return clamp(vec2(q.x / uBackRect.z, 1.0 - q.y / uBackRect.w), vec2(0.0005), vec2(0.9995));
 }
 vec3 backdrop(vec2 st, float lod) {
   vec4 c = textureLod(uBack, st, lod);
   return c.rgb + (1.0 - c.a) * uSurface;
 }
 // Frosted glass: the backdrop under a gaussian blur of deviation sigma (design units),
-// gathered from 32 taps on a golden-angle spiral out to 2.5 deviations. Each tap reads a
+// gathered from taps on a golden-angle spiral out to 2.5 deviations. Each tap reads a
 // mip about as wide as the gap between taps, so the frost stays smooth while the backdrop moves.
+// A small blur needs few taps: 8 up to a deviation of 2 device px, rising to 32 at 8 px.
+int taps(float sigma) { return int(clamp(ceil(sigma * uUnit * 4.0), 8.0, 32.0)); }
 vec3 frosted(vec2 p, float sigma) {
   float lod = max(log2(sigma * 0.8 * uUnit) - 0.5, 0.0);
   vec3 sum = vec3(0.0);
   float total = 0.0;
+  int n = taps(sigma);
+  float nf = float(n);
   for (int i = 0; i < 32; i++) {
+    if (i >= n) break;
     float f = float(i) + 0.5;
-    float r = sqrt(f / 32.0) * 2.5 * sigma;
+    float r = sqrt(f / nf) * 2.5 * sigma;
     float a = f * 2.39996323;
     float w = exp(-0.5 * r * r / (sigma * sigma));
     sum += backdrop(toUv(p + r * vec2(cos(a), sin(a))), lod) * w;
@@ -104,6 +143,30 @@ vec3 bent(vec2 p, vec2 bend, float split, float lod) {
     backdrop(toUv(p + bend * (1.0 + split)), lod).r,
     backdrop(toUv(p + bend), lod).g,
     backdrop(toUv(p + bend * (1.0 - split)), lod).b);
+}
+// Physically based bend. Across the bevel (x: 0 at the rim, 1 where the top turns flat) the glass is a
+// convex superellipse of exponent uProfile (2 = a circle, 4 = Apple's squircle). Light from the backdrop
+// leaves straight up through it; tracing it back, a ray entering the top surface refracts by Snell's
+// law and runs through the glass to the backdrop, so it lands this far inwards (\xD7 uBendNorm makes the
+// largest bend 1). The bend peaks just inside the rim and fades to nothing on the flat top.
+float bendAt(float x, float ior) {
+  float u = 1.0 - clamp(x, 0.0, 1.0);
+  float up = pow(u, uProfile);
+  float y = pow(max(1.0 - up, 0.0), 1.0 / uProfile);
+  float slope = pow(u, uProfile - 1.0) * pow(max(1.0 - up, 1e-4), 1.0 / uProfile - 1.0);
+  vec3 n = normalize(vec3(slope, 0.0, 1.0));
+  vec3 t = refract(vec3(0.0, 0.0, -1.0), n, 1.0 / ior);
+  return -t.x / max(-t.z, 1e-3) * (0.15 + y) * uBendNorm;
+}
+// The bend in each colour: blue refracts more than red (its index is higher), so the rim splits
+// into a warm inner and a cool outer fringe. split = the share the index spreads either side.
+vec3 bentPhysical(vec2 at, vec2 inward, float x, float split, float lod) {
+  // \xD7 2.5: glass's own spread is a fraction of a pixel at this size; this shows it on hard edges only.
+  float dn = split * (uIor - 1.0) * 2.5;
+  return vec3(
+    backdrop(toUv(at + inward * bendAt(x, uIor - dn)), lod).r,
+    backdrop(toUv(at + inward * bendAt(x, uIor)), lod).g,
+    backdrop(toUv(at + inward * bendAt(x, uIor + dn)), lod).b);
 }
 float roundRect(vec2 p, vec2 b, float r) {
   vec2 q = abs(p) - b + r;
@@ -167,9 +230,12 @@ vec3 frostedRadial(vec2 q, float sigma) {
   float lod = max(log2(sigma * 0.8 * uUnit) - 0.5, 0.0);
   vec3 sum = vec3(0.0);
   float total = 0.0;
+  int n = taps(sigma);
+  float nf = float(n);
   for (int i = 0; i < 32; i++) {
+    if (i >= n) break;
     float f = float(i) + 0.5;
-    float r = sqrt(f / 32.0) * 2.5 * sigma;
+    float r = sqrt(f / nf) * 2.5 * sigma;
     float a = f * 2.39996323;
     vec2 t = q + r * vec2(cos(a), sin(a));
     float w = exp(-0.5 * r * r / (sigma * sigma)) * step(shape(t), 0.0);
@@ -221,13 +287,22 @@ void main() {
     // shape its direction would break along the diagonals. Mask and light keep the real shape.
     float bendEdge = edge;
     vec2 bendDir = dir;
+    float fd = dist;
+    float bandWidth = uBevel * uEdgeBand;
     if (uBand > 0.0) {
-      float fd = field(local);
+      fd = field(local);
       bendDir = normalize(vec2(field(local + vec2(e, 0.0)) - fd, field(local + vec2(0.0, e)) - fd) + 1e-6);
       bendEdge = 1.0 - smoothstep(0.0, uBand, -fd);
+      bandWidth = uBand;
     }
     vec2 magnified = local / (uMag * h + 1.0);
-    vec2 bend = -bendDir * uRefract * pow(bendEdge, uBendCurve);
+    // How far across the bevel this point is (0 at the rim), on the physical profile.
+    float across = -fd / bandWidth;
+    // Glass cannot shift what is behind it much further than it is thick. The peak bend is held to a
+    // third of the shorter half size and to the bevel band, so a short capsule keeps a clear middle and
+    // a corner never folds the backdrop back on itself.
+    vec2 inward = -bendDir * min(uRefract, min(0.33 * min(uHalf.x, uHalf.y), bandWidth * 1.2));
+    vec2 bend = inward * bendAt(across, uIor);
     float split = uDisp * 0.35;
     float lod = max(mix(uBlurCenter, uBlurEdge, pow(bendEdge, 1.3)) + uBlurShift, 0.0);
     vec2 at = uCenter + magnified;
@@ -235,9 +310,13 @@ void main() {
       // Frosted (inside the glass only: outside, nothing of it shows). The frost hides the
       // colour split, so one bent point is enough; uFrostMix lets the sharp bend show through.
       vec3 frost = frosted(at + bend, uFrostBlur * mix(1.0, uFrostEdge, pow(bendEdge, 1.3)));
-      glass = uFrostMix < 1.0 ? mix(bent(at, bend, split, lod), frost, uFrostMix) : frost;
+      glass = uFrostMix < 1.0 ? mix(bentPhysical(at, inward, across, split, lod), frost, uFrostMix) : frost;
+      // A light frost does not hide the colour split: red and blue keep their own offsets from green,
+      // read a mip softer so a busy backdrop splits into a smooth fringe, not per-pixel glitter.
+      float soft = lod + 1.5;
+      glass = max(glass + (bentPhysical(at, inward, across, split, soft) - backdrop(toUv(at + bend), soft)) * vec3(1.0, 0.0, 1.0), 0.0);
     } else {
-      glass = bent(at, bend, split, lod);
+      glass = bentPhysical(at, inward, across, split, lod);
     }
     // Vibrancy: what shows through, more (or less) saturated.
     if (uSaturation != 1.0) glass = max(mix(vec3(dot(glass, vec3(0.2126, 0.7152, 0.0722))), glass, uSaturation), 0.0);
@@ -268,8 +347,10 @@ void main() {
   float ring = exp(-hx * hx);
   glass *= dim(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * uInner * 1.5);
 
-  // Rim light + fresnel; leans a little towards the cursor when there is one.
-  float fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
+  // Rim light + Fresnel (Schlick, from the index: glass reflects 4 % head on, nearly all at a grazing
+  // angle); leans a little towards the cursor when there is one.
+  float f0 = pow((uIor - 1.0) / (uIor + 1.0), 2.0);
+  float fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - normal.z, 0.0, 1.0), 5.0);
   float rimW = max(uDevicePx * 1.1, 1.0) * uRimWidth;
   float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(dist + rimW * 1.8));
   float fall = exp(-(local.y / 30.0) * (local.y / 30.0));
@@ -286,6 +367,15 @@ void main() {
   vec3 rimCol = mix(vec3(1.0), warmCool, down * 0.6);
   rimCol = mix(rimCol, vec3(0.12, 0.6, 1.2), back * 0.85);
   glass += rimCol * (rimLine * rimDir * uRim + fresnel * front * uFresnel * step(0.001, uRim));
+
+  // Specular: a glint where the bevel faces the light. The light sits up and to the left and swings
+  // towards the cursor when there is one, so the glint travels round the rim as the pointer moves.
+  vec2 toLight = normalize(mix(vec2(-0.45, -0.89), uLightDir, uLightMix) + 1e-6);
+  // The rim is steepest where it meets the page, so a low light catches the edges that face it, all
+  // along them: the top and left at rest. It brightens the rim line itself (a soft band centred on
+  // it), so it never reads as a second border.
+  float onLine = (dist + rimW * 1.8) / (rimW * 2.5);
+  glass += vec3(1.0) * pow(max(dot(dir, toLight), 0.0), 3.0) * exp(-onLine * onLine) * uSpecular;
 
   // Caustic: warm light gathering inside the bottom edge.
   glass += vec3(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth) * down * uCaustic;
@@ -313,45 +403,67 @@ function createEngine() {
     console.warn("[liquid-glass] shader failed to compile", gl.getShaderInfoLog(s));
     return null;
   };
-  const vs = compile(gl.VERTEX_SHADER, VERTEX);
-  const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT);
-  const program = gl.createProgram();
-  if (!vs || !fs || !program) return null;
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-  gl.useProgram(program);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const attr = gl.getAttribLocation(program, "a");
-  gl.enableVertexAttribArray(attr);
-  gl.vertexAttribPointer(attr, 2, gl.FLOAT, false, 0, 0);
-  const layer = () => {
-    const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
+  const locations = /* @__PURE__ */ new Map();
+  let empty = null;
+  const texture = (mips) => {
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    return { canvas, ctx, tex };
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    if (mips) gl.generateMipmap(gl.TEXTURE_2D);
+    return tex;
+  };
+  const setup = () => {
+    const vs = compile(gl.VERTEX_SHADER, VERTEX);
+    const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT);
+    const program = gl.createProgram();
+    if (!vs || !fs || !program) return false;
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return false;
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const attr = gl.getAttribLocation(program, "a");
+    gl.enableVertexAttribArray(attr);
+    gl.vertexAttribPointer(attr, 2, gl.FLOAT, false, 0, 0);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    locations.clear();
+    for (const [name, value] of [["uBack", 0], ["uFront", 1]]) gl.uniform1i(gl.getUniformLocation(program, name), value);
+    u = (name) => {
+      if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name));
+      return locations.get(name) ?? null;
+    };
+    empty = texture(false);
+    return true;
+  };
+  let u = (_name) => null;
+  if (!setup()) return null;
+  const layer = () => {
+    const canvas = document.createElement("canvas");
+    return { canvas, ctx: canvas.getContext("2d") };
   };
   const back = layer();
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-  gl.generateMipmap(gl.TEXTURE_2D);
   const front = layer();
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   if (!back.ctx || !front.ctx) return null;
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-  gl.uniform1i(gl.getUniformLocation(program, "uBack"), 0);
-  gl.uniform1i(gl.getUniformLocation(program, "uFront"), 1);
-  const locations = /* @__PURE__ */ new Map();
-  const u = (name) => {
-    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name));
-    return locations.get(name) ?? null;
+  let caches = /* @__PURE__ */ new WeakMap();
+  const cacheOf = (v) => {
+    let c = caches.get(v);
+    if (!c) caches.set(v, c = { back: null, front: null, version: NaN, w: 0, h: 0, lx: 0, ly: -1, mix: -1, sx: 0, sy: 0, light: false });
+    return c;
+  };
+  const forget = (v) => {
+    const c = caches.get(v);
+    if (c) {
+      gl.deleteTexture(c.back);
+      gl.deleteTexture(c.front);
+      caches.delete(v);
+    }
   };
   const views = /* @__PURE__ */ new Set();
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -382,14 +494,16 @@ function createEngine() {
     const m = v.lens(refresh);
     if (!m || m.width < 2 || m.height < 2) {
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
+      cacheOf(v).light = false;
       return;
     }
     const st = v.canvas.style;
-    st.left = `${m.left}px`;
-    st.top = `${m.top}px`;
-    st.width = `${m.width}px`;
-    st.height = `${m.height}px`;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const place = [`${m.left}px`, `${m.top}px`, `${m.width}px`, `${m.height}px`];
+    if (st.left !== place[0]) st.left = place[0];
+    if (st.top !== place[1]) st.top = place[1];
+    if (st.width !== place[2]) st.width = place[2];
+    if (st.height !== place[3]) st.height = place[3];
+    const dpr = deviceScale();
     const devW = Math.max(2, Math.round(m.width * dpr));
     const devH = Math.max(2, Math.round(m.height * dpr));
     if (v.canvas.width !== devW || v.canvas.height !== devH) {
@@ -403,24 +517,53 @@ function createEngine() {
     gl.viewport(0, 0, devW, devH);
     const unit = m.unit;
     const r = m.refraction;
+    const c = cacheOf(v);
+    c.sx = m.screenX;
+    c.sy = m.screenY;
+    c.light = m.cursorLight;
     if (r) {
-      for (const l of [back, front]) {
-        if (l.canvas.width !== devW || l.canvas.height !== devH) {
-          l.canvas.width = devW;
-          l.canvas.height = devH;
+      const hasFront = !!r.paint && r.paint.length > 1;
+      const pic = r.picture;
+      if (pic && (r.version === void 0 || r.version !== c.version || c.w !== pic.canvas.width || c.h !== pic.canvas.height)) {
+        c.back ??= texture(true);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, c.back);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pic.canvas);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        c.version = r.version;
+        c.w = pic.canvas.width;
+        c.h = pic.canvas.height;
+      } else if (!pic && (r.version === void 0 || r.version !== c.version || c.w !== devW || c.h !== devH)) {
+        for (const l of hasFront ? [back, front] : [back]) {
+          if (l.canvas.width !== devW || l.canvas.height !== devH) {
+            l.canvas.width = devW;
+            l.canvas.height = devH;
+          }
+          l.ctx.setTransform(1, 0, 0, 1, 0, 0);
+          l.ctx.clearRect(0, 0, devW, devH);
+          l.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         }
-        l.ctx.setTransform(1, 0, 0, 1, 0, 0);
-        l.ctx.clearRect(0, 0, devW, devH);
-        l.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        r.paint?.(back.ctx, front.ctx);
+        c.back ??= texture(true);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, c.back);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, back.canvas);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        if (hasFront) {
+          c.front ??= texture(false);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, c.front);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, front.canvas);
+        }
+        c.version = r.version;
+        c.w = devW;
+        c.h = devH;
       }
-      r.paint(back.ctx, front.ctx);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, back.tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, back.canvas);
-      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.bindTexture(gl.TEXTURE_2D, c.back);
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, front.tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, front.canvas);
+      gl.bindTexture(gl.TEXTURE_2D, hasFront ? c.front : empty);
+      gl.uniform4f(u("uBackRect"), pic ? pic.x : 0, pic ? pic.y : 0, c.w, c.h);
     }
     gl.uniform1f(u("uTextured"), r ? 1 : 0);
     gl.uniform1f(u("uRefract"), r?.refract ?? 0);
@@ -460,6 +603,12 @@ function createEngine() {
     gl.uniform1f(u("uTopBase"), 0.02 * m.strength * (k.reflection ?? 1));
     gl.uniform1f(u("uRimWidth"), Math.max(0.05, k.rimWidth ?? 1));
     gl.uniform1f(u("uFresnel"), 0.02 * (k.fresnel ?? 1));
+    const ior = Math.max(1.01, k.ior ?? 1.5);
+    const profile = Math.max(1.5, k.profile ?? 4);
+    gl.uniform1f(u("uIor"), ior);
+    gl.uniform1f(u("uProfile"), profile);
+    gl.uniform1f(u("uBendNorm"), bendNorm(ior, profile));
+    gl.uniform1f(u("uSpecular"), 0.4 * m.strength * (k.specular ?? 1));
     gl.uniform1f(u("uBendCurve"), Math.max(0.05, k.bendCurve ?? 1.6));
     gl.uniform1f(u("uEdgeBand"), 0.35 * Math.max(0.05, k.bendDepth ?? 1));
     gl.uniform1f(u("uSaturation"), Math.max(0, k.saturation ?? 1));
@@ -476,12 +625,26 @@ function createEngine() {
     const dx = pointer.x - m.screenX;
     const dy = pointer.y - m.screenY;
     const d = Math.hypot(dx, dy);
-    gl.uniform2f(u("uLightDir"), d > 0.5 ? dx / d : 0, d > 0.5 ? dy / d : -1);
-    gl.uniform1f(u("uLightMix"), m.cursorLight ? pointer.mix : 0);
+    c.lx = d > 0.5 ? dx / d : 0;
+    c.ly = d > 0.5 ? dy / d : -1;
+    c.mix = m.cursorLight ? pointer.mix : 0;
+    gl.uniform2f(u("uLightDir"), c.lx, c.ly);
+    gl.uniform1f(u("uLightMix"), c.mix);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     v.ctx.clearRect(0, 0, devW, devH);
     v.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
     v.drawn?.();
+  };
+  const lightChanged = (v) => {
+    const c = caches.get(v);
+    if (!c) return true;
+    if (!c.light) return false;
+    const dx = pointer.x - c.sx;
+    const dy = pointer.y - c.sy;
+    const d = Math.hypot(dx, dy);
+    const lx = d > 0.5 ? dx / d : 0;
+    const ly = d > 0.5 ? dy / d : -1;
+    return Math.abs(pointer.mix - c.mix) > 0.04 || lx * c.lx + ly * c.ly < 0.99966;
   };
   let raf2 = 0;
   let last2 = 0;
@@ -502,7 +665,7 @@ function createEngine() {
       const moving = v.step(dt, still);
       if (moving) running2 = true;
       if (!v.visible) continue;
-      if (moving || v.dirty || relight) {
+      if (moving || v.dirty || relight && lightChanged(v)) {
         const refresh = v.dirty;
         v.dirty = false;
         draw(v, refresh);
@@ -543,20 +706,37 @@ function createEngine() {
   new MutationObserver(invalidateAll).observe(document.body, { attributes: true, attributeFilter: ["data-theme"], subtree: true });
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", invalidateAll);
   window.addEventListener("resize", invalidateAll, { passive: true });
-  glCanvas.addEventListener("webglcontextlost", () => {
+  glCanvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
     dead = true;
+    cancelAnimationFrame(raf2);
+    raf2 = 0;
+    last2 = 0;
+    caches = /* @__PURE__ */ new WeakMap();
     for (const v of views) {
       v.lost();
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
     }
-    engine = void 0;
+  });
+  glCanvas.addEventListener("webglcontextrestored", () => {
+    if (!setup()) return;
+    dead = false;
+    glCanvas.width = glCanvas.height = 1;
+    for (const v of views) {
+      v.dirty = true;
+      v.restored?.();
+    }
+    wake();
   });
   return {
     add: (v) => {
       views.add(v);
       wake();
     },
-    remove: (v) => views.delete(v),
+    remove: (v) => {
+      views.delete(v);
+      forget(v);
+    },
     wake,
     resolveColor
   };
@@ -1165,7 +1345,6 @@ function drawDom(ctx, root, options) {
 // src/surface.ts
 var GLASS = typeof matchMedia !== "undefined" && !matchMedia("(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)").matches;
 var lastScroll = 0;
-var readFrame = null;
 if (typeof window !== "undefined") addEventListener("scroll", () => {
   lastScroll = performance.now();
 }, { passive: true, capture: true });
@@ -1187,7 +1366,7 @@ var getProbe = () => {
     const c = document.createElement("canvas");
     c.width = PW;
     c.height = PH;
-    probeCtx = c.getContext("2d", { willReadFrequently: true });
+    probeCtx = c.getContext("2d");
   }
   return probeCtx;
 };
@@ -1234,7 +1413,7 @@ function surface(host, o = {}) {
   else host.append(canvas);
   let scrolled = false, w = 0, h = 0, corner = null, tint = 0, blur = 0, labels = [host], padY = 0, padL = 0, moves = false, ready = false, pressed = false, hovered = false;
   let surfaceRgb = [1, 1, 1], color = [1, 1, 1];
-  const page = { canvas: document.createElement("canvas"), ctx: null, key: "", at: 0, stale: true, timer: 0 };
+  const page = { canvas: document.createElement("canvas"), ctx: null, at: 0, stale: true, timer: 0, tail: 0, version: 0, docX: 0, docY: 0, mx: 0, my: 0, w: 0, h: 0, inkAt: 0, hold: false };
   const press = { x: 0, v: 0 }, growX = { x: 0, v: 0 }, growY = { x: 0, v: 0 };
   const unready = () => {
     if (ready) {
@@ -1245,10 +1424,7 @@ function surface(host, o = {}) {
   const ink = (dark) => {
     for (const el of labels) {
       const next = !(el !== host && el.matches(CHOSEN)) && dark(el);
-      if (next !== el.hasAttribute("data-glass-light")) {
-        el.toggleAttribute("data-glass-light", next);
-        if (el === host) view.dirty = true;
-      }
+      if (next !== el.hasAttribute("data-glass-light")) el.toggleAttribute("data-glass-light", next);
     }
   };
   const read = () => {
@@ -1279,6 +1455,46 @@ function surface(host, o = {}) {
     color = [c[0], c[1], c[2]];
     tint = clamp((parseFloat(st.getPropertyValue("--gc-tint-amount")) || 0) / 100);
     blur = parseFloat(st.getPropertyValue("--gc-blur")) || 0;
+  };
+  const inkFrom = (x, y, dpr, now) => {
+    page.inkAt = now;
+    if (!readShade(page.canvas, x, y, w * dpr, h * dpr, tint, color)) return;
+    const b = host.getBoundingClientRect();
+    ink((el) => {
+      const q = el === host ? b : el.getBoundingClientRect();
+      const L = shadeIn((q.left - b.left) / b.width, (q.top - b.top) / b.height, (q.right - b.left) / b.width, (q.bottom - b.top) / b.height);
+      return el.hasAttribute("data-glass-light") ? L < 0.21 : L < 0.16;
+    });
+  };
+  const snapshot = (W, H, padX, padTop, padBottom, dpr, devW, devH, lx, ly) => {
+    page.ctx ??= page.canvas.getContext("2d");
+    const pg = page.ctx;
+    if (!pg) return;
+    const mx = 24, my = moves ? Math.max(24, Math.round(Math.min(innerHeight, 800) / 2)) : 24;
+    const cw = devW + Math.round(2 * mx * dpr), ch = devH + Math.round(2 * my * dpr);
+    if (page.canvas.width !== cw || page.canvas.height !== ch) {
+      page.canvas.width = cw;
+      page.canvas.height = ch;
+    }
+    pg.setTransform(1, 0, 0, 1, 0, 0);
+    pg.clearRect(0, 0, cw, ch);
+    pg.setTransform(dpr, 0, 0, dpr, (padX + mx) * dpr, (padTop + my) * dpr);
+    pg.fillStyle = rgbCss(surfaceRgb);
+    pg.fillRect(-padX - mx, -padTop - my, W + 2 * mx, H + 2 * my);
+    drawDom(pg, document.body, {
+      origin: { left: lx, top: ly },
+      region: { left: lx - padX - mx, top: ly - padTop - my, right: lx + w + padX + mx, bottom: ly + h + padBottom + my },
+      // Glass never shows other glass.
+      skip: (el) => el.hasAttribute("data-glass-host") || el.hasAttribute("data-glass-skip"),
+      onStale: () => {
+        page.stale = true;
+        view.dirty = true;
+        engine3.wake();
+      }
+    });
+    Object.assign(page, { docX: lx + scrollX, docY: ly + scrollY, mx, my, w: devW, h: devH, at: performance.now(), stale: false });
+    page.version++;
+    inkFrom((padX + mx) * dpr, (padTop + my) * dpr, dpr, page.at);
   };
   const view = {
     canvas,
@@ -1324,11 +1540,30 @@ function surface(host, o = {}) {
       const bevel = lerp(DESIGN_HEIGHT * 0.42, 62, pc);
       const radius = corner === null ? 999 : corner * (hy / (h / 2));
       const rect = host.getBoundingClientRect();
+      const W = w + 2 * padX, H = h + padTop + padBottom, dpr = deviceScale(), now = performance.now();
+      const lx = rect.left + (rect.width - w) / 2, ly = rect.top + (rect.height - h) / 2;
+      if (page.hold) {
+        page.hold = false;
+        page.docX = lx + scrollX;
+        page.docY = ly + scrollY;
+      }
+      const shiftX = page.docX - (lx + scrollX), shiftY = page.docY - (ly + scrollY);
+      const devW = Math.max(2, Math.round(W * dpr)), devH = Math.max(2, Math.round(H * dpr));
+      const live2 = !!o.live?.(), outside = Math.abs(shiftX) > page.mx - 0.5 || Math.abs(shiftY) > page.my - 0.5;
+      if (page.w !== devW || page.h !== devH || outside || live2 || page.stale && now - page.at > 120) {
+        snapshot(W, H, padX, padTop, padBottom, dpr, devW, devH, lx, ly);
+      } else if (page.stale && !page.timer) page.timer = window.setTimeout(() => {
+        page.timer = 0;
+        scrolled = true;
+        engine3.wake();
+      }, 125 - (now - page.at));
+      const sx = page.docX - (lx + scrollX), sy = page.docY - (ly + scrollY);
+      const ox = Math.round((sx - page.mx) * dpr), oy = Math.round((sy - page.my) * dpr);
       return {
         left: (scrolls ? -padL : -padX) - host.clientLeft,
         top: (scrolls ? -padY : -padTop) - host.clientTop,
-        width: w + 2 * padX,
-        height: h + padTop + padBottom,
+        width: W,
+        height: H,
         unit,
         cx: padX + w / 2,
         cy: padTop + h / 2,
@@ -1349,64 +1584,9 @@ function surface(host, o = {}) {
         edgeClear: 0.2,
         cursorLight: true,
         refraction: {
-          paint: (back) => {
-            back.translate(padX, padTop);
-            back.fillStyle = rgbCss(surfaceRgb);
-            back.fillRect(-padX, -padTop, w + 2 * padX, h + padTop + padBottom);
-            const r = host.getBoundingClientRect(), lx = r.left + (r.width - w) / 2, ly = r.top + (r.height - h) / 2;
-            const target = back.canvas, now = performance.now();
-            const key = moves ? `${target.width}:${target.height}:${Math.round(lx * 2)}:${Math.round(ly * 2)}` : `${target.width}:${target.height}`;
-            page.ctx ??= page.canvas.getContext("2d");
-            const live2 = !!o.live?.(), frameId = document.timeline.currentTime;
-            const due = !page.at || now - page.at > 120 && !(moves && readFrame === frameId);
-            if (!live2 && !due && !page.timer && (moves || page.stale || key !== page.key)) page.timer = window.setTimeout(() => {
-              page.timer = 0;
-              scrolled = true;
-              engine3.wake();
-            }, 120);
-            let fresh = false;
-            if (page.ctx && (live2 || due && (page.stale || key !== page.key || moves))) {
-              fresh = true;
-              page.stale = false;
-              page.key = key;
-              page.at = now;
-              if (moves) readFrame = frameId;
-              if (page.canvas.width !== target.width || page.canvas.height !== target.height) {
-                page.canvas.width = target.width;
-                page.canvas.height = target.height;
-              }
-              const pg = page.ctx;
-              pg.setTransform(1, 0, 0, 1, 0, 0);
-              pg.clearRect(0, 0, target.width, target.height);
-              pg.setTransform(back.getTransform());
-              drawDom(pg, document.body, {
-                origin: { left: lx, top: ly },
-                region: { left: lx - padX, top: ly - padTop, right: lx + w + padX, bottom: ly + h + padBottom },
-                // Glass never shows other glass.
-                skip: (el) => el.hasAttribute("data-glass-host") || el.hasAttribute("data-glass-skip"),
-                onStale: () => {
-                  page.stale = true;
-                  view.dirty = true;
-                  engine3.wake();
-                }
-              });
-            }
-            back.save();
-            back.setTransform(1, 0, 0, 1, 0, 0);
-            back.drawImage(page.canvas, 0, 0);
-            back.restore();
-            if (fresh) {
-              const s = target.width / (w + 2 * padX);
-              if (readShade(target, padX * s, padTop * s, w * s, h * s, tint, color)) {
-                const b = host.getBoundingClientRect();
-                ink((el) => {
-                  const q = el === host ? b : el.getBoundingClientRect();
-                  const L = shadeIn((q.left - b.left) / b.width, (q.top - b.top) / b.height, (q.right - b.left) / b.width, (q.bottom - b.top) / b.height);
-                  return el.hasAttribute("data-glass-light") ? L < 0.21 : L < 0.16;
-                });
-              }
-            }
-          },
+          // The picture slides under the glass on the GPU: no upload until it is read again.
+          version: page.version,
+          picture: { canvas: page.canvas, x: -ox, y: -oy },
           refract: lerp(44, 37, pc),
           magnify: 0,
           dispersion: 0.12,
@@ -1448,28 +1628,42 @@ function surface(host, o = {}) {
     host.addEventListener("pointerenter", (e) => {
       if (e.pointerType === "mouse" && !off()) {
         hovered = true;
-        dirty();
+        engine3.wake();
       }
     }, on);
     host.addEventListener("pointerleave", () => {
       pressed = hovered = false;
-      dirty();
+      engine3.wake();
     }, on);
   }
-  const io = new IntersectionObserver(([e]) => {
-    view.visible = e.isIntersecting;
-    dirty();
+  const io = new IntersectionObserver((es) => {
+    view.visible = es[es.length - 1].isIntersecting;
+    scrolled = true;
+    engine3.wake();
   });
   io.observe(host);
   const ro = new ResizeObserver(dirty);
   ro.observe(host);
   const mo = new MutationObserver(dirty);
   mo.observe(host, { attributes: true, attributeFilter: ["class", "disabled", "aria-pressed", "aria-current", "hidden"] });
-  addEventListener("scroll", () => {
-    if (moves) {
+  addEventListener("scroll", (e) => {
+    const t = e.target;
+    if (t instanceof Element && t !== document.documentElement && t !== document.body && t.contains(host)) {
+      page.hold = true;
+      page.stale = true;
       scrolled = true;
       engine3.wake();
+      return;
     }
+    if (!moves) return;
+    scrolled = true;
+    engine3.wake();
+    clearTimeout(page.tail);
+    page.tail = window.setTimeout(() => {
+      page.stale = true;
+      scrolled = true;
+      engine3.wake();
+    }, 150);
   }, { passive: true, capture: true, signal: ac.signal });
   for (const t of ["transitionrun", "transitionend"]) host.addEventListener(t, (e) => {
     if (e.target === host) dirty();
@@ -1487,6 +1681,7 @@ function surface(host, o = {}) {
     ro.disconnect();
     mo.disconnect();
     clearTimeout(page.timer);
+    clearTimeout(page.tail);
     engine3.remove(view);
     canvas.remove();
     for (const el of /* @__PURE__ */ new Set([host, ...labels])) el.removeAttribute("data-glass-light");
@@ -1589,7 +1784,7 @@ var Lens = class {
       view.dirty = true;
       engine3.wake();
     };
-    const page = { canvas: document.createElement("canvas"), ctx: null, key: "", stale: true };
+    const page = { canvas: document.createElement("canvas"), ctx: null, key: "", stale: true, version: 0, place: "" };
     const paintPage = (back, padX, padTop, width, height) => {
       const b = root.getBoundingClientRect(), t = back.canvas, key = `${t.width}:${t.height}:${Math.round(b.left * 2)}:${Math.round(b.top * 2)}`;
       page.ctx ??= page.canvas.getContext("2d");
@@ -1667,6 +1862,11 @@ var Lens = class {
         }
         const padX = fit ? 0 : 16, padTop = fit ? 0 : Math.round(this.h * 0.3 + 6), padBottom = fit ? 0 : Math.round(this.h * 1.1 + 8);
         const box = root.getBoundingClientRect(), unit = this.h / UNITS;
+        const key = `${root.offsetWidth}:${root.offsetHeight}:${Math.round(box.left * 2)}:${Math.round(box.top * 2)}:${fit}`;
+        if (refresh || key !== page.place) {
+          page.place = key;
+          page.version++;
+        }
         const hx = fit ? Math.min(this.w / 2 * this.sx, this.x, root.offsetWidth - this.x) : this.w / 2 * this.sx;
         const hy = fit ? Math.min(this.h / 2 * this.sy, this.y, root.offsetHeight - this.y) : this.h / 2 * this.sy;
         const round = this.r >= Math.min(this.w, this.h) / 2 - 0.5;
@@ -1703,6 +1903,7 @@ var Lens = class {
               paintPage(back, padX, padTop, root.offsetWidth + 2 * padX, root.offsetHeight + padTop + padBottom);
               paintControl(back, front, root, selected, redraw);
             },
+            version: page.version,
             refract: lerp(6, 37, pc) * OPTICS * lerp(0.06, 1, pc) * this.bend,
             magnify: this.mag * pc,
             dispersion: 0.12 * pc * this.bend,
@@ -1720,8 +1921,6 @@ var Lens = class {
       },
       lost: () => {
         delete knob.dataset.live;
-        this.wake = this.nudge = () => {
-        };
       }
     };
     this.wake = () => {
@@ -1732,8 +1931,11 @@ var Lens = class {
       this.moved = true;
       engine3.wake();
     };
-    const io = new IntersectionObserver(([e]) => {
-      view.visible = e.isIntersecting;
+    this.bump = () => {
+      page.version++;
+    };
+    const io = new IntersectionObserver((es) => {
+      view.visible = es[es.length - 1].isIntersecting;
       this.wake();
     });
     io.observe(root);
@@ -1764,6 +1966,8 @@ var Lens = class {
   };
   teardown = () => {
   };
+  bump = () => {
+  };
   /** Place it: centre in the control, stretch on each axis, and how far open it is (0 to 1). */
   pose(x, y, sx, sy, p) {
     this.x = x;
@@ -1785,6 +1989,10 @@ var Lens = class {
   refresh() {
     this.wake();
   }
+  /** Something inside the control moved (a slider's fill, a switch's track colour): paint it again on the next pose. */
+  repaint() {
+    this.bump();
+  }
   destroy() {
     this.teardown();
     this.teardown = () => {
@@ -1805,11 +2013,7 @@ var Spring = class {
   }
   step(dt) {
     if (reduceMQ.matches) return this.snap();
-    const k = this.w * this.w, c = 2 * this.z * this.w, h = dt / 4;
-    for (let i = 0; i < 4; i++) {
-      this.v += (-k * (this.x - this.to) - c * this.v) * h;
-      this.x += this.v * h;
-    }
+    advanceSpring(this, this.to, this.w, this.z, dt);
   }
   get still() {
     return Math.abs(this.x - this.to) < this.eps && Math.abs(this.v) < this.eps * 10;
@@ -1829,7 +2033,7 @@ var last = 0;
 var loop = (t) => {
   const dt = Math.min(0.05, last ? (t - last) / 1e3 : 1 / 60);
   last = t;
-  raf = tick(dt) ? requestAnimationFrame(loop) : 0;
+  raf = !driven && tick(dt) ? requestAnimationFrame(loop) : 0;
   if (!raf) last = 0;
 };
 var engine2;
@@ -1843,6 +2047,9 @@ var drive = () => {
   engine2.add({ canvas, ctx: canvas.getContext("2d"), dirty: false, visible: false, step: tick, lens: () => null, lost: () => {
     driven = false;
     if (running.size && !raf) raf = requestAnimationFrame(loop);
+  }, restored: () => {
+    driven = true;
+    engine2.wake();
   } });
 };
 var animate = (f) => {
@@ -1932,7 +2139,7 @@ function slider(host, sig) {
   host.classList.add("gc-range");
   const W = 64, H = 40, REST = 0.62, RW = W * REST;
   const knob = knobOf(host);
-  const g = new Lens(host, knob, { w: W, h: H, r: H / 2, bend: 0.35 });
+  const g = new Lens(host, knob, { w: W, h: H, r: H / 2, bend: 0.5, mag: 0.6 });
   const min = +range.min || 0, max = range.max === "" ? 100 : +range.max, step = +range.step || 1;
   const geo = () => {
     const b = host.getBoundingClientRect(), t = track.getBoundingClientRect();
@@ -1949,8 +2156,12 @@ function slider(host, sig) {
     s.step(dt);
     const st = clamp2(Math.abs(x.v) / 2400, 0, 0.28);
     const fill = x.x - G.tx;
-    host.style.setProperty("--gc-fill-w", fill <= RW / 2 + 0.5 ? "0px" : `${fill.toFixed(2)}px`);
-    g.pose(x.x, G.cy, s.x * (1 + st), s.x * (1 - st * 0.45), clamp2((s.x - REST) / (1 - REST), 0, 1) * 0.75);
+    const fw = fill <= RW / 2 + 0.5 ? "0px" : `${fill.toFixed(2)}px`;
+    if (host.style.getPropertyValue("--gc-fill-w") !== fw) {
+      host.style.setProperty("--gc-fill-w", fw);
+      g.repaint();
+    }
+    g.pose(x.x, G.cy, s.x * (1 + st), s.x * (1 - st * 0.45), clamp2((s.x - REST) / (1 - REST), 0, 1) * 0.88);
     return held || !(x.still && s.still);
   });
   const set = () => {
@@ -2217,7 +2428,11 @@ function toggle(host, sig) {
     pos.step(dt);
     s.step(dt);
     const p = clamp2(s.x, 0, 1), k = 1 + (PEAK - 1) * p;
-    sw.style.setProperty("--gc-on", clamp2(pos.x, 0, 1).toFixed(3));
+    const lit = clamp2(pos.x, 0, 1).toFixed(3);
+    if (sw.style.getPropertyValue("--gc-on") !== lit) {
+      sw.style.setProperty("--gc-on", lit);
+      g.repaint();
+    }
     g.pose(PAD + KW / 2 + pos.x * (W - KW - 2 * PAD), H / 2, k, k, p * 0.6);
     return held || !(pos.still && s.still);
   });

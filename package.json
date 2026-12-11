@@ -1,6 +1,6 @@
 {
   "name": "glass-controls",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A framework-free control layer of liquid glass: one WebGL2 engine for surfaces and lenses, frosted menus, sliders, segmented controls, switches and spring touch physics.",
   "type": "module",
   "main": "dist/glass-controls.js",
@@ -26,10 +26,13 @@
   "scripts": {
     "build": "esbuild src/index.js --bundle --format=esm --outfile=dist/glass-controls.js && esbuild src/index.js --bundle --minify --format=esm --outfile=dist/glass-controls.min.js && cp src/glass-controls.css src/glass-controls.d.ts dist/",
     "check": "npm run build && node scripts/check.mjs",
+    "bench": "npm run build && node scripts/bench.mjs",
+    "perf": "npm run build && node scripts/bench.mjs --check",
     "serve": "python3 -m http.server 8811"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "playwright": "^1.65.0"
   },
   "keywords": [
     "glass",
