@@ -1,6 +1,6 @@
 {
   "name": "glass-controls",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A framework-free control layer of liquid glass: one WebGL2 engine for surfaces and lenses, frosted menus, sliders, segmented controls, switches and spring touch physics.",
   "type": "module",
   "main": "dist/glass-controls.js",
