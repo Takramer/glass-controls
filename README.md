@@ -210,7 +210,7 @@ Spring                                        // the damped spring, if you want 
 
 To run the examples, see [Try it](#try-it). To work on the source, run `npm install` first.
 
-`npm run build` rebuilds `dist/` with esbuild. `npm run check` builds, then checks the spring, server safety, the MIT notice, the lack of runtime imports and the material values.
+`npm run build` rebuilds `dist/` with esbuild; commit `dist/` with the source, since the examples load it. `npm run check` builds, then checks the spring, server safety, the MIT notice, the lack of runtime imports, the material values, the types and alt text, and, in Chromium, the measurable [design rules](docs/design-rules.md) on every example page. `npm run perf` measures the frame cost against `scripts/perf-budget.json`.
 
 ## Credits
 

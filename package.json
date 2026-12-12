@@ -25,7 +25,7 @@
   ],
   "scripts": {
     "build": "esbuild src/index.js --bundle --format=esm --outfile=dist/glass-controls.js && esbuild src/index.js --bundle --minify --format=esm --outfile=dist/glass-controls.min.js && cp src/glass-controls.css src/glass-controls.d.ts dist/",
-    "check": "npm run build && node scripts/check.mjs",
+    "check": "npm run build && node scripts/check.mjs && node scripts/rules.mjs",
     "bench": "npm run build && node scripts/bench.mjs",
     "perf": "npm run build && node scripts/bench.mjs --check",
     "serve": "python3 -m http.server 8811"
