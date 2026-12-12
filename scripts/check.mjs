@@ -1,7 +1,8 @@
 // Runs without a browser: the built package must import on a server, and its spring must settle.
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
-import { Spring, init } from '../dist/glass-controls.js'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import * as kit from '../dist/glass-controls.js'
+const { Spring, init } = kit
 
 const s = new Spring(0, 0.001)
 s.to = 1
@@ -29,4 +30,15 @@ assert.ok(js.includes('Bilal Abdullah'), 'the engine keeps its MIT notice in the
 assert.ok(!/^import\s/m.test(js), 'the bundle has no runtime dependency')
 const css = readFileSync(new URL('../dist/glass-controls.css', import.meta.url), 'utf8')
 for (const v of ['--gc-tint-amount: 32%', '--gc-blur: 1px', '--gc-menu-tint-amount: 66%', '--gc-menu-blur: 16px']) assert.ok(css.includes(v), v)
+
+// Every export has a type, and every typed name is exported.
+const dts = readFileSync(new URL('../dist/glass-controls.d.ts', import.meta.url), 'utf8')
+assert.deepEqual([...dts.matchAll(/^export (?:function|class|const) (\w+)/gm)].map((m) => m[1]).sort(), Object.keys(kit).sort(), 'dist/glass-controls.d.ts matches the exports')
+
+// Every image has words: alt text in the docs, an alt attribute in the examples.
+const read = (f) => readFileSync(new URL(`../${f}`, import.meta.url), 'utf8')
+for (const f of ['README.md', ...readdirSync(new URL('../docs', import.meta.url)).filter((n) => n.endsWith('.md')).map((n) => `docs/${n}`)])
+  for (const m of read(f).matchAll(/!\[([^\]]*)\]\(([^)]+)\)/g)) assert.ok(m[1].trim(), `${f}: image ${m[2]} has no alt text`)
+for (const f of readdirSync(new URL('../examples', import.meta.url)).filter((n) => n.endsWith('.html')))
+  for (const m of read(`examples/${f}`).matchAll(/<img\b[^>]*>/g)) assert.ok(/\balt=/.test(m[0]), `examples/${f}: ${m[0]} has no alt`)
 console.log('check passed')

@@ -1,6 +1,6 @@
 # Design rules
 
-Glass is easy to overuse. These rules keep it doing one job: lifting controls off the content while keeping them tied to it. They restate Apple's guidance for its own material ([WWDC25 "Meet Liquid Glass"](https://developer.apple.com/videos/play/wwdc2025/219/), [HIG: Materials](https://developer.apple.com/design/human-interface-guidelines/materials)) for the web.
+Glass is easy to overuse. These rules keep it doing one job: lifting controls off the content while keeping them tied to it. They restate Apple's guidance for its own material ([WWDC25 "Meet Liquid Glass"](https://developer.apple.com/videos/play/wwdc2025/219/), [HIG: Materials](https://developer.apple.com/design/human-interface-guidelines/materials)) for the web. `npm run check` measures rules 2, 4, 5, 8 and 9 on every example page (`scripts/rules.mjs`); the rest are judgment.
 
 1. **Control layer only.** Glass is for what floats over content: a bar, its menus, a toolbar on a photo or a video, a slider over a map. Content itself (cards, articles, images, lists) is never glass.
 2. **One depth of glass.** Never stack glass on glass. A `backdrop-filter` on a parent stops the child's backdrop from seeing the page, and two layers of blur read as mud. A menu that drops from a glass bar is the bar's sibling, positioned under it, not its child.
