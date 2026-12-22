@@ -28,7 +28,7 @@ const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 const srv = http.createServer((q, r) => {
   const url = decodeURIComponent(q.url.split('?')[0])
   const f = build && url === '/dist/glass-controls.js' ? path.resolve(build) : path.join(root, url)
-  if ((!f.startsWith(root) && f !== path.resolve(build ?? '')) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { r.writeHead(404); return r.end() }
+  if ((!f.startsWith(root + path.sep) && f !== path.resolve(build ?? '')) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { r.writeHead(404); return r.end() }
   r.writeHead(200, { 'content-type': TYPES[path.extname(f)] || 'application/octet-stream' })
   fs.createReadStream(f).pipe(r)
 }).listen(0, '127.0.0.1')
