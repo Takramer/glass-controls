@@ -220,4 +220,4 @@ To run the examples, see [Try it](#try-it). To work on the source, run `npm inst
 
 ## Licence
 
-MIT, copyright 2026 Thomas Kramer. The engine is MIT, copyright 2026 Bilal Abdullah Gürşen: see [src/LICENSE.liquid-glass](src/LICENSE.liquid-glass).
+MIT, copyright 2026-2027 Thomas Kramer. The engine is MIT, copyright 2026 Bilal Abdullah Gürşen: see [src/LICENSE.liquid-glass](src/LICENSE.liquid-glass).
